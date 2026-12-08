@@ -24,6 +24,8 @@ Clannect Capture, and all of it is general-purpose. Before 1.0, the API may chan
     colour per clip, scrollbars, and zoom around the pointer.
   - `Timeline::setLinking(Linking::WithAlt)` makes linked clips follow a drag or a trim only while Alt is
     held. `Linking::Always` is the default.
+  - `Timeline::setWheelScrollsTime(true)` makes the plain wheel go back and forth in time, and Shift + wheel
+    scroll the tracks. The default is the other way round.
 - **Elements and surfaces:**
   - Elements gain hover-within, input-transparent elements, `setInputOnlyInChildren` for overlay layers,
     and `invalidatePaint(area)`.

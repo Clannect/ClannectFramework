@@ -901,7 +901,9 @@ bool Timeline::onPointer(const PointerEvent &event) {
             return true;
         }
         Vec2 d = event.wheelDelta;
-        if (hasModifier(event.modifiers, Modifier::Shift) && d.x == 0.0f) {
+        // A vertical wheel turned to time: Shift + wheel, or the plain wheel
+        // with setWheelScrollsTime (then Shift + wheel scrolls the tracks).
+        if (d.x == 0.0f && hasModifier(event.modifiers, Modifier::Shift) != m_wheelTime) {
             d = {d.y, 0.0f};
         }
         const Vec2 before = m_scroll;

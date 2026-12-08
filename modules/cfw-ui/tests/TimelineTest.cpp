@@ -342,6 +342,26 @@ void wheelAndPaint() {
     checkNear(zoomed, 12.5, 1e-9, "Ctrl + wheel zooms in");
     checkNear(f.tl->xAt(10), before, 0.6, "around the pointer");
 
+    // setWheelScrollsTime: the plain wheel goes forward in time, Shift + wheel scrolls the tracks.
+    f.tl->setWheelScrollsTime(true);
+    PointerEvent down = pointer(PointerEvent::Type::Wheel, {f.tl->xAt(10), f.tl->rect().y + 60});
+    down.wheelDelta = {0, -40};
+    const Vec2 was = f.tl->scrollOffset();
+    f.surface.dispatch(down);
+    check(f.tl->scrollOffset().x > was.x && f.tl->scrollOffset().y == was.y,
+          "with wheel-scrolls-time, the wheel moves forward in time");
+    const float forward = f.tl->scrollOffset().x;
+    PointerEvent up = down;
+    up.wheelDelta = {0, 40};
+    f.surface.dispatch(up);
+    check(f.tl->scrollOffset().x < forward, "and back");
+    PointerEvent tracks = down;
+    tracks.modifiers = Modifier::Shift;
+    const float timeBefore = f.tl->scrollOffset().x;
+    f.surface.dispatch(tracks);
+    checkNear(f.tl->scrollOffset().x, timeBefore, 1e-6, "Shift + wheel leaves time where it is");
+    f.tl->setWheelScrollsTime(false);
+
     f.tl->setSelectedClip(1);
     f.tl->setPlayhead(15.0);
     f.tl->setMarkers({{5.0, Color::fromRgba8(0xe3, 0x28, 0x3f), "Ace"}});

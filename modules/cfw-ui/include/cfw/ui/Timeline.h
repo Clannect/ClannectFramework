@@ -65,8 +65,9 @@
 // (trackRenamed), Escape cancels.
 //
 // Input: the wheel scrolls the tracks, Shift + wheel (or a horizontal wheel)
-// scrolls time, Ctrl + wheel zooms around the pointer. The scroll bars can
-// be dragged.
+// scrolls time, Ctrl + wheel zooms around the pointer (setWheelScrollsTime
+// swaps the first two: the wheel goes back and forth in time). The scroll
+// bars can be dragged.
 //
 // Threads: the surface's thread.
 
@@ -180,6 +181,9 @@ public:
     enum class Linking : std::uint8_t { Always, WithAlt };
     void setLinking(Linking linking) noexcept { m_linking = linking; }
     [[nodiscard]] Linking linking() const noexcept { return m_linking; }
+    // The plain wheel scrolls time (back and forth), Shift + wheel the tracks.
+    void setWheelScrollsTime(bool time) noexcept { m_wheelTime = time; }
+    [[nodiscard]] bool wheelScrollsTime() const noexcept { return m_wheelTime; }
     void setSnapping(bool snapping) noexcept { m_snapping = snapping; }
     [[nodiscard]] bool snapping() const noexcept { return m_snapping; }
     void setTool(Tool tool);
@@ -309,6 +313,7 @@ private:
     double m_playhead = 0.0;
     double m_zoom = 6.0;
     bool m_snapping = true;
+    bool m_wheelTime = false;
     Linking m_linking = Linking::Always;
     double m_fps = 0.0;
     Tool m_tool = Tool::Select;
