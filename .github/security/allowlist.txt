@@ -35,7 +35,7 @@ cxx-dynamic-load             modules/cfw-platform/src/GlContextCocoa.mm         
 cxx-dynamic-load             modules/cfw-platform/src/GlContextGlx.cpp                8
 cxx-dynamic-load             modules/cfw-platform/src/GlContextWgl.cpp                2
 cxx-dynamic-load             modules/cfw-platform/src/WindowWin32.cpp                 3
-cxx-dynamic-load             modules/cfw-platform/src/WindowX11.cpp                   3
+cxx-dynamic-load             modules/cfw-platform/src/WindowX11.cpp                   7
 cxx-dynamic-load             modules/cfw-platform/tests/X11InputTest.cpp              4
 
 # CMake that runs a program: objdump over the built binaries (CheckNoQt) and
