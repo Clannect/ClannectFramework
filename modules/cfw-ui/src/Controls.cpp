@@ -30,7 +30,11 @@ void Label::setText(String text) {
     m_text = std::move(text);
     setAccessibleName(m_text);
     m_layoutWidth = -1.0f;
-    invalidateLayout();
+    // A label of fixed size keeps its place whatever it says (a running
+    // clock): only it is repainted, the window is not laid out again.
+    if (!(fixedSize().x > 0.0f && fixedSize().y > 0.0f)) {
+        invalidateLayout();
+    }
     invalidatePaint();
 }
 

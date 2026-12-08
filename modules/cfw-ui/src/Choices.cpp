@@ -523,8 +523,13 @@ void Dropdown::setItems(std::vector<String> items) {
 }
 
 void Dropdown::setCurrentIndex(int index) {
+    // Without a label of its own, it is called what it shows; a name the
+    // owner gave ("Playback speed") stays (the value is told apart).
+    const bool unnamed = accessibleName().empty() || accessibleName() == currentText();
     m_current = m_items.empty() || index < 0 ? -1 : std::min(index, int(m_items.size()) - 1);
-    setAccessibleName(currentText());
+    if (unnamed) {
+        setAccessibleName(currentText());
+    }
     invalidatePaint();
 }
 

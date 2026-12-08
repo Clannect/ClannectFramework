@@ -1,5 +1,7 @@
-// X11 backend: Xlib, an input method for text (Xutf8LookupString), MIT
-// XPutImage presentation, Xft.dpi for the scale, and the CLIPBOARD
+// X11 backend: Xlib, an input method for text (Xutf8LookupString),
+// presentation through MIT-SHM (a shared memory segment the server reads
+// the frame from, when the server is on this machine and libXext is
+// installed; else XPutImage, which sends the pixels over the socket), Xft.dpi for the scale, and the CLIPBOARD
 // selection (ICCCM: TARGETS, UTF8_STRING, STRING; INCR when reading), and
 // file drops (XDND version 5, text/uri-list).
 //
@@ -14,6 +16,8 @@
 
 #include <dlfcn.h>
 #include <langinfo.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
 #include <locale.h>
 #include <poll.h>
 #include <unistd.h>
@@ -120,6 +124,21 @@ struct DeviceEvent {
 };
 } // namespace xi2
 
+// MIT-SHM, declared here like XInput 2 (libXext is loaded at run time).
+namespace xshm {
+struct SegmentInfo { // XShmSegmentInfo
+    XID shmseg = 0;
+    int shmid = -1;
+    char *shmaddr = nullptr;
+    Bool readOnly = False;
+};
+struct Api {
+    Bool (*attach)(Display *, SegmentInfo *) = nullptr;
+    Bool (*detach)(Display *, SegmentInfo *) = nullptr;
+    Bool (*putImage)(Display *, Drawable, GC, XImage *, int, int, int, int, unsigned, unsigned, Bool) = nullptr;
+};
+} // namespace xshm
+
 struct X11Connection {
     Display *display = nullptr;
     // XInput 2, when the server has it and libXi is installed.
@@ -148,11 +167,43 @@ struct X11Connection {
          xdndFinished = 0, xdndSelection = 0, xdndTypeList = 0, xdndActionCopy = 0, uriList = 0, dropProperty = 0;
     String clipboard;
     bool ownsClipboard = false;
+    // MIT-SHM: usable once a first segment attached (a remote server
+    // refuses it). CFW_NO_SHM=1 turns it off.
+    xshm::Api shm;
+    bool shmTried = false;
+    bool shmBroken = false;
 };
+
 
 X11Connection &connection() {
     static X11Connection c;
     return c;
+}
+
+// The MIT-SHM functions, or null when the server or libXext lacks them.
+const xshm::Api *sharedMemory() {
+    X11Connection &c = connection();
+    if (!c.shmTried) {
+        c.shmTried = true;
+        int opcode = 0, event = 0, error = 0;
+        const char *off = std::getenv("CFW_NO_SHM");
+        if ((!off || !*off || *off == '0') && XQueryExtension(c.display, "MIT-SHM", &opcode, &event, &error)) {
+            // Never dlclose'd: Xlib keeps the extension's hooks for the display's life.
+            if (void *library = dlopen("libXext.so.6", RTLD_NOW | RTLD_LOCAL)) {
+                c.shm.attach = reinterpret_cast<decltype(c.shm.attach)>(dlsym(library, "XShmAttach"));
+                c.shm.detach = reinterpret_cast<decltype(c.shm.detach)>(dlsym(library, "XShmDetach"));
+                c.shm.putImage = reinterpret_cast<decltype(c.shm.putImage)>(dlsym(library, "XShmPutImage"));
+            }
+        }
+        c.shmBroken = !c.shm.attach || !c.shm.detach || !c.shm.putImage;
+    }
+    return c.shmBroken ? nullptr : &c.shm;
+}
+
+bool gShmFailed = false;
+int shmErrorHandler(Display *, XErrorEvent *) {
+    gShmFailed = true;
+    return 0;
 }
 
 bool connect() {
@@ -561,6 +612,7 @@ public:
             XUngrabPointer(c.display, CurrentTime);
         }
         c.windows.erase(m_window);
+        releaseShared();
         if (m_ic) {
             XDestroyIC(m_ic);
         }
@@ -819,11 +871,70 @@ public:
     }
 
 private:
+    // A shared segment of at least `bytes`, attached to the server; false
+    // (and MIT-SHM off for the connection) when that fails.
+    bool ensureShared(std::size_t bytes) {
+        if (m_shared.shmaddr && m_sharedBytes >= bytes) {
+            return true;
+        }
+        const xshm::Api *api = sharedMemory();
+        if (!api) {
+            return false;
+        }
+        releaseShared();
+        X11Connection &c = connection();
+        const int id = shmget(IPC_PRIVATE, bytes, IPC_CREAT | 0600);
+        if (id < 0) {
+            return false;
+        }
+        void *address = shmat(id, nullptr, 0);
+        if (address == reinterpret_cast<void *>(-1)) {
+            shmctl(id, IPC_RMID, nullptr);
+            return false;
+        }
+        m_shared.shmid = id;
+        m_shared.shmaddr = static_cast<char *>(address);
+        m_shared.readOnly = True;
+        gShmFailed = false;
+        XSync(c.display, False);
+        auto previous = XSetErrorHandler(shmErrorHandler);
+        const bool attached = api->attach(c.display, &m_shared) != 0;
+        XSync(c.display, False);
+        XSetErrorHandler(previous);
+        // Removed now: the segment lives until both sides detach.
+        shmctl(id, IPC_RMID, nullptr);
+        if (!attached || gShmFailed) {
+            shmdt(m_shared.shmaddr);
+            m_shared = {};
+            c.shmBroken = true; // a remote server: XPutImage from now on
+            return false;
+        }
+        m_sharedBytes = bytes;
+        return true;
+    }
+
+    void releaseShared() {
+        if (!m_shared.shmaddr) {
+            return;
+        }
+        Display *display = connection().display;
+        connection().shm.detach(display, &m_shared);
+        XSync(display, False);
+        shmdt(m_shared.shmaddr);
+        m_shared = {};
+        m_sharedBytes = 0;
+    }
+
     void blit(const std::vector<PixelRect> *only = nullptr) {
         if (m_frame.empty()) {
             return;
         }
         Display *display = connection().display;
+        const std::size_t bytes = m_frame.size() * 4u;
+        if (ensureShared(bytes)) {
+            blitShared(only);
+            return;
+        }
         XImage image{};
         image.width = m_frameSize.x;
         image.height = m_frameSize.y;
@@ -854,6 +965,53 @@ private:
             XPutImage(display, m_window, gc, &image, 0, 0, 0, 0, unsigned(w), unsigned(h));
         }
         XFlush(display);
+    }
+
+    // The changed rows into the segment, then the server copies from it.
+    // XSync after: the server has read the segment before it is written again.
+    void blitShared(const std::vector<PixelRect> *only) {
+        Display *display = connection().display;
+        const int fw = m_frameSize.x;
+        XImage image{};
+        image.width = fw;
+        image.height = m_frameSize.y;
+        image.format = ZPixmap;
+        image.data = m_shared.shmaddr;
+        image.obdata = reinterpret_cast<char *>(&m_shared);
+        image.byte_order = LSBFirst;
+        image.bitmap_unit = 32;
+        image.bitmap_bit_order = LSBFirst;
+        image.bitmap_pad = 32;
+        image.depth = DefaultDepth(display, DefaultScreen(display));
+        image.bytes_per_line = fw * 4;
+        image.bits_per_pixel = 32;
+        image.red_mask = 0xFF0000;
+        image.green_mask = 0x00FF00;
+        image.blue_mask = 0x0000FF;
+        XInitImage(&image);
+        GC gc = DefaultGC(display, DefaultScreen(display));
+        const int w = std::min(fw, m_size.x), h = std::min(m_frameSize.y, m_size.y);
+        auto *pixels = reinterpret_cast<std::uint32_t *>(m_shared.shmaddr);
+        const auto put = [&](int x0, int y0, int x1, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                const std::size_t at = std::size_t(y) * std::size_t(fw) + std::size_t(x0);
+                std::memcpy(pixels + at, m_frame.data() + at, std::size_t(x1 - x0) * 4u);
+            }
+            connection().shm.putImage(display, m_window, gc, &image, x0, y0, x0, y0, unsigned(x1 - x0),
+                                      unsigned(y1 - y0), False);
+        };
+        if (only) {
+            for (const PixelRect &r : *only) {
+                const int x0 = std::max(0, r.x), y0 = std::max(0, r.y);
+                const int x1 = std::min(w, r.x + r.width), y1 = std::min(h, r.y + r.height);
+                if (x1 > x0 && y1 > y0) {
+                    put(x0, y0, x1, y1);
+                }
+            }
+        } else if (w > 0 && h > 0) {
+            put(0, 0, w, h);
+        }
+        XSync(display, False);
     }
 
     Vec2 logical(int x, int y) const { return {float(x) / m_scale, float(y) / m_scale}; }
@@ -948,6 +1106,8 @@ private:
     Vec2i m_size;
     std::vector<std::uint32_t> m_frame;
     Vec2i m_frameSize;
+    xshm::SegmentInfo m_shared;   // MIT-SHM segment for presenting, if any
+    std::size_t m_sharedBytes = 0;
     bool m_repaint = false;
     bool m_fullScreen = false;
     bool m_frameless = false;

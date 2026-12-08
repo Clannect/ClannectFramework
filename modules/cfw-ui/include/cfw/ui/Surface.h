@@ -154,8 +154,12 @@ public:
     // ---- Shortcuts ----
     // A key press that the focused element (and its ancestors) did not take
     // runs the shortcut with its chord, unless a modal popup is open.
+    // `beforeControls` runs it first instead, before the focused element
+    // sees the key, unless that element takes typed text (a text field) or
+    // a popup is open: for keys that mean one thing everywhere in a window,
+    // as a player's Space (not the button or switch last clicked).
     using ShortcutId = std::uint64_t;
-    ShortcutId addShortcut(KeyChord chord, std::function<void()> action);
+    ShortcutId addShortcut(KeyChord chord, std::function<void()> action, bool beforeControls = false);
     void removeShortcut(ShortcutId id);
 
     // The pointer's shape at the last pointer position.
@@ -248,6 +252,7 @@ private:
         ShortcutId id;
         KeyChord chord;
         std::function<void()> action;
+        bool beforeControls = false;
     };
     std::vector<Shortcut> m_shortcuts;
     ShortcutId m_nextShortcut = 1;

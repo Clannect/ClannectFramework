@@ -20,6 +20,8 @@ namespace cfw {
 class Label : public Element {
 public:
     explicit Label(String text = {});
+    // A label with a fixed width and height only repaints when its text
+    // changes; any other lays the window out again.
     void setText(String text);
     [[nodiscard]] const String &text() const noexcept { return m_text; }
     void setWrap(bool wrap);

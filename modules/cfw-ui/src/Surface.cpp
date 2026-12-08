@@ -564,9 +564,9 @@ std::optional<TimePoint> Surface::nextTimer() const {
 
 // ---- Shortcuts, cursor, tooltips ----------------------------------------------
 
-Surface::ShortcutId Surface::addShortcut(KeyChord chord, std::function<void()> action) {
+Surface::ShortcutId Surface::addShortcut(KeyChord chord, std::function<void()> action, bool beforeControls) {
     const ShortcutId id = m_nextShortcut++;
-    m_shortcuts.push_back({id, chord, std::move(action)});
+    m_shortcuts.push_back({id, chord, std::move(action), beforeControls});
     return id;
 }
 
@@ -817,6 +817,16 @@ bool Surface::dispatch(const KeyEvent &event) {
     m_closed.clear();
     if (event.type == KeyEvent::Type::Press) {
         hideToolTip();
+    }
+    // Window-wide keys first, unless typing or in a popup.
+    if (event.type == KeyEvent::Type::Press && m_popups.empty() && !(m_focus && m_focus->textInputArea())) {
+        for (const Shortcut &shortcut : m_shortcuts) {
+            if (shortcut.beforeControls && shortcut.chord.matches(event)) {
+                const std::function<void()> action = shortcut.action; // may remove itself
+                action();
+                return true;
+            }
+        }
     }
     // With nothing focused, a dialog still hears its keys (Enter, Escape).
     Element *start = m_focus;

@@ -1,0 +1,75 @@
+**Not released yet.** Everything on `main` since 0.2.1, for the next version's notes. All of it was made for
+Clannect Capture, and all of it is general-purpose. Before 1.0, the API may change between versions.
+
+## What's new since 0.2.1
+
+### cfw-ui
+
+- **Layout:**
+  - `Box` covers flexbox's everyday subset: direction, gap, padding on each side, align, justify, wrap,
+    shrink-to-fit and maximum content width.
+  - A `Box` can have its own background, hover and pressed fills, borders on chosen sides, and a radius. It
+    can also be clickable, with `clicked`, `doubleClicked` and `contextMenuRequested`.
+  - `Grid` has equal, weighted (`2fr 1fr`) or auto-fill columns.
+- **Controls:**
+  - `ToggleSwitch` and `SegmentedControl` are animated, follow `Theme::reducedMotion`, and work with the
+    keyboard and screen readers.
+  - `ToastHost` shows stacked notices that dismiss themselves.
+  - `Label` can have its own font, size, colour, alignment, line spacing and eliding.
+- **Timeline**, a multi-track editing timeline:
+  - It has a ruler with markers and a playhead, and track headers with mute, hide and lock.
+  - Clips can be moved and trimmed by dragging, with frame-exact snapping. A drag shows a ghost, a drop
+    preview and an extend indicator.
+  - It supports a razor tool, badges, multi-select by box or Ctrl/Shift + click, renaming tracks in place, a
+    colour per clip, scrollbars, and zoom around the pointer.
+  - `Timeline::setLinking(Linking::WithAlt)` makes linked clips follow a drag or a trim only while Alt is
+    held. `Linking::Always` is the default.
+- **Elements and surfaces:**
+  - Elements gain hover-within, input-transparent elements, `setInputOnlyInChildren` for overlay layers,
+    and `invalidatePaint(area)`.
+  - `Surface::focusVisible()` reports whether focus came from Tab rather than from a click.
+  - `Surface::addShortcut(chord, action, beforeControls)` runs a shortcut before the focused control. An
+    example is Space to play while a button has focus. A text field or an open popup still gets the key
+    first.
+  - Space activates a focused `Box` only when it was focused from the keyboard.
+- **Damage-limited repainting:** only the changed areas are repainted and copied to the screen.
+  `PartialPaintTest` checks that this matches a full repaint pixel for pixel.
+
+### cfw-platform and cfw-app
+
+- **Frameless windows:** minimize, maximize, system move and resize on X11 and Win32.
+  `UiWindow::beginMove`, `beginResize` and `toggleMaximized` are new.
+- **`ScreenCast`:** the freedesktop ScreenCast portal, with the desktop's picker, restore tokens and several
+  sources at once, plus the Screenshot portal.
+- **`GlobalShortcuts`:** system-wide shortcuts through the freedesktop portal on Linux and `RegisterHotKey`
+  on Windows.
+- **`focusedScreen()`:** reports which monitor holds the focused window.
+- **Window identity:** `WindowOptions::applicationId` sets the X11 window class, and `Window::setIcon` sets
+  the window icon.
+
+### cfw-io
+
+- **`ChildProcess`:** runs long-running programs with input, collected or streamed output, and extra
+  descriptors. Child processes end with the application.
+- **D-Bus:** file descriptors can be passed.
+
+## Changed
+
+- `Timeline::setGroupsMoveTogether(bool)` is replaced by `Timeline::setLinking(Linking)`.
+- A `Dropdown` keeps an accessible name that the application gave it. Choosing an item no longer renames it.
+
+## Faster
+
+- **X11 presents through MIT-SHM.** The X server reads the frame from a shared memory segment instead of
+  receiving it over the socket.
+  - `libXext` is loaded at run time, like `libXi`.
+  - Without the extension, on a remote display, or with `CFW_NO_SHM=1`, windows fall back to `XPutImage`.
+  - Presenting a 1600×900 frame took about 10% less time on the development machine.
+- **A fixed-size `Label` only repaints when its text changes.** A label with a fixed width and height no
+  longer lays the whole window out again. A running clock in Clannect Capture's editor went from a full
+  layout every frame (about 14 ms) to none.
+
+## Fixed
+
+- GCC 13 at `-O3` reported a false array-bounds error in `Timeline::setSelectedClip`, which broke the Linux
+  CI build.

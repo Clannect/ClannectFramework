@@ -1,4 +1,5 @@
 #include "cfw/ui/Layout.h"
+#include "KeyActivation.h"
 
 #include <algorithm>
 #include <cmath>
@@ -384,8 +385,7 @@ bool Box::onPointer(const PointerEvent &event) {
 }
 
 bool Box::onKey(const KeyEvent &event) {
-    if (m_clickable && event.type == KeyEvent::Type::Press && !event.repeat &&
-        (event.key == Key::Space || event.key == Key::Enter)) {
+    if (m_clickable && detail::activatesControl(*this, event)) {
         m_lastModifiers = event.modifiers;
         clicked.emit();
         return true;

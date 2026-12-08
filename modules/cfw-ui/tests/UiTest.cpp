@@ -517,7 +517,42 @@ void choices() {
     surface.dispatch(key(Key::F));
     checkEqual(zooms, 1, "elsewhere it is");
     surface.removeShortcut(zoom);
+    // A shortcut before the controls: Space plays even with a check box
+    // focused by a click, but is still typed into a field.
+    int plays = 0;
+    const auto play = surface.addShortcut(KeyChord::parse("Space").value(), [&] { ++plays; }, true);
+    CheckBox &clicked = column.add<CheckBox>("Loop");
+    surface.layout();
+    click(surface, clicked.rect().x + 5, clicked.rect().y + 5);
+    check(clicked.isChecked(), "the click checks the box");
+    surface.dispatch(key(Key::Space));
+    check(plays == 1 && clicked.isChecked(), "Space runs a before-controls shortcut, not the focused box");
+    surface.setFocus(&refused);
+    surface.dispatch(key(Key::Space));
+    checkEqual(plays, 1, "in a text field it does not run");
+    surface.removeShortcut(play);
+    surface.dispatch(key(Key::Space));
+    surface.setFocus(&clicked);
+    surface.dispatch(key(Key::Space));
+    check(!clicked.isChecked(), "without it, Space toggles the focused box as before");
+    column.remove(clicked).reset();
     column.remove(refused).reset();
+
+    // A dropdown's own name stays when its choice changes; without one it
+    // is called what it shows.
+    Dropdown &speed = column.add<Dropdown>(std::vector<String>{"1x", "2x"}, 0);
+    checkEqual(speed.accessibleName(), String("1x"), "an unnamed dropdown is called what it shows");
+    speed.setCurrentIndex(1);
+    checkEqual(speed.accessibleName(), String("2x"), "and follows it");
+    speed.setAccessibleName("Speed");
+    speed.setCurrentIndex(0);
+    checkEqual(speed.accessibleName(), String("Speed"), "a name given to it stays when the choice changes");
+    {
+        AccessibleNode node;
+        speed.describeAccessible(node);
+        checkEqual(node.value, String("1x"), "with the choice as its value");
+    }
+    column.remove(speed).reset();
 
     // Painting everything with a popup open does not fail.
     Dropdown &again = column.add<Dropdown>(std::vector<String>{"A", "B"}, 0);
