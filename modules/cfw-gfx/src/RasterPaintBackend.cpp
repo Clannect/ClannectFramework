@@ -586,6 +586,27 @@ void RasterPaintBackend::paintSpan(const Source &source, const CompositeState &s
     }
 }
 
+bool RasterPaintBackend::readBack(const Recti &area, Image &out) const {
+    const Recti r = area.intersected({0, 0, m_width, m_height});
+    if (r.isEmpty()) {
+        return false;
+    }
+    auto created = Image::create(static_cast<std::uint32_t>(r.width), static_cast<std::uint32_t>(r.height),
+                                 AlphaMode::Premultiplied);
+    if (!created) {
+        return false;
+    }
+    out = std::move(created).value();
+    const std::size_t row = static_cast<std::size_t>(r.width) * 4u;
+    for (int y = 0; y < r.height; ++y) {
+        std::memcpy(out.pixels().data() + static_cast<std::size_t>(y) * out.stride(),
+                    m_target.pixels().data() + static_cast<std::size_t>(r.y + y) * m_target.stride() +
+                        static_cast<std::size_t>(r.x) * 4u,
+                    row);
+    }
+    return true;
+}
+
 void RasterPaintBackend::pushClipRect(const RectF &rect, const Transform2D &transform) {
     if (transform.isAffine() && transform(0, 1) == 0.0 && transform(1, 0) == 0.0) {
         // Axis-aligned: whole pixels, each edge rounded to the nearest pixel

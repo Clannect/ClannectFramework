@@ -58,6 +58,10 @@ Clannect Capture, and all of it is general-purpose. Before 1.0, the API may chan
 - **`BlendMode::Difference`:** each colour channel becomes |source − destination|, using Qt's formula. White
   text in this mode shows the opposite colours of whatever is under it.
 
+- **`PaintBackend::readBack(area, out)`:** copies what is painted so far in an area. It's for effects that use
+  what is under them, such as Clannect Capture's tinted inverted text. `RasterPaintBackend` implements it;
+  other backends return false.
+
 ## Changed
 
 - `Timeline::setGroupsMoveTogether(bool)` is replaced by `Timeline::setLinking(Linking)`.

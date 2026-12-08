@@ -44,6 +44,7 @@ public:
     void pushClipRect(const RectF &rect, const Transform2D &transform) override;
     void pushClipPath(const PainterPath &path, const Transform2D &transform, FillRule rule) override;
     void popClip() override;
+    bool readBack(const Recti &area, Image &out) const override;
 
 private:
     struct ClipLevel {

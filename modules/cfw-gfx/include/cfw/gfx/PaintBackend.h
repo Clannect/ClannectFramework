@@ -64,6 +64,16 @@ public:
     virtual void pushClipRect(const RectF &rect, const Transform2D &transform) = 0;
     virtual void pushClipPath(const PainterPath &path, const Transform2D &transform, FillRule rule) = 0;
     virtual void popClip() = 0;
+
+    // Copies the target's premultiplied pixels in `area` (target pixels,
+    // clamped to the target) into `out`, made that size: what is painted so
+    // far, for effects that use what is under them. False when the backend
+    // cannot (the default) or the area is empty.
+    virtual bool readBack(const Recti &area, Image &out) const {
+        static_cast<void>(area);
+        static_cast<void>(out);
+        return false;
+    }
 };
 
 } // namespace cfw

@@ -110,6 +110,15 @@ void solidFillsAndBlending() {
     // Premultiplied (128, 128, 128, 128): 128 + d - 2 d * 128 / 255, about 128.
     check(near(at(photo, 2, 0), {127, 128, 128, 255}, 1), "half-transparent white meets halfway (grey)");
 
+    Image back;
+    {
+        RasterPaintBackend backend(photo);
+        check(backend.readBack({1, 0, 5, 1}, back) && back.width() == 2 && back.height() == 1,
+              "readBack copies what is painted, clamped to the target");
+        check(!backend.readBack({7, 0, 2, 1}, back), "and nothing outside it");
+    }
+    check(near(at(back, 0, 0), {200, 100, 30, 255}, 1), "the pixels read back");
+
     Image half = canvas(4, 1);
     {
         RasterPaintBackend backend(half);
