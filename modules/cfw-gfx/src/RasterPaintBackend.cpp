@@ -197,6 +197,9 @@ struct RasterPaintBackend::Source {
     GradientSpread spread = GradientSpread::Pad;
     // Linear: t = (u - start) . d / |d|^2.
     double sx = 0, sy = 0, dx = 0, dy = 0, invLength2 = 0;
+    // Linear, affine, and the same t along a row (a vertical gradient, say):
+    // each product in t's x-step is exactly zero.
+    bool rowConstant = false;
     // Radial: focal f, centre - focal cd, radius r, a = cd.cd - r^2.
     double fx = 0, fy = 0, cdx = 0, cdy = 0, a = 0;
     bool degenerate = false;
@@ -294,6 +297,9 @@ bool RasterPaintBackend::makeSource(const Brush &brush, const Transform2D &brush
             source.dy = static_cast<double>(brush.end().y) - brush.start().y;
             const double l2 = source.dx * source.dx + source.dy * source.dy;
             source.invLength2 = l2 > 0.0 ? 1.0 / l2 : 0.0;
+            const double du = inverse->operator()(0, 0);
+            const double dv = inverse->operator()(1, 0);
+            source.rowConstant = source.affine && (du == 0.0 || source.dx == 0.0) && (dv == 0.0 || source.dy == 0.0);
         } else {
             source.kind = SourceKind::Radial;
             source.fx = brush.focal().x;
@@ -558,6 +564,11 @@ void RasterPaintBackend::paintSpan(const Source &source, const CompositeState &s
     std::uint8_t *d = m_target.pixels().data() + static_cast<std::size_t>(y) * m_target.stride() + static_cast<std::size_t>(begin) * 4u;
     if (source.kind == SourceKind::Solid) {
         blend(d, source.color.data(), 0, c, count);
+    } else if (source.rowConstant) {
+        // One colour for the whole span: blended as a solid colour.
+        std::uint8_t colour[4];
+        fetch(source, y, begin, 1, colour);
+        blend(d, colour, 0, c, count);
     } else {
         fetch(source, y, begin, count, m_pixels.data());
         blend(d, m_pixels.data(), 4, c, count);

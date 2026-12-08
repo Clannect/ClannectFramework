@@ -69,6 +69,10 @@ Clannect Capture, and all of it is general-purpose. Before 1.0, the API may chan
   longer lays the whole window out again. A running clock in Clannect Capture's editor went from a full
   layout every frame (about 14 ms) to none.
 
+- **Gradients constant along a row are 8× faster.** A top-to-bottom gradient, for example, is now filled
+  with one colour per row instead of being worked out pixel by pixel. The pixels are byte-identical to
+  before. A full 1440×900 gradient went from 4.4 ms to 0.56 ms; Qt 6.11's raster engine takes 0.16 ms.
+
 ## Fixed
 
 - GCC 13 at `-O3` reported a false array-bounds error in `Timeline::setSelectedClip`, which broke the Linux
