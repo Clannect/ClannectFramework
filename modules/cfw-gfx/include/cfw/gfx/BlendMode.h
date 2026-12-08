@@ -20,6 +20,7 @@ enum class BlendMode : std::uint8_t {
     Multiply,       // darken: tinting
     Screen,         // lighten
     Plus,           // add, saturating
+    Difference,     // |source - destination|: white inverts what is below
 };
 
 } // namespace cfw

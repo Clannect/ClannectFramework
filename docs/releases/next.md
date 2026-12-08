@@ -53,6 +53,11 @@ Clannect Capture, and all of it is general-purpose. Before 1.0, the API may chan
   descriptors. Child processes end with the application.
 - **D-Bus:** file descriptors can be passed.
 
+### cfw-gfx
+
+- **`BlendMode::Difference`:** each colour channel becomes |source − destination|, using Qt's formula. White
+  text in this mode shows the opposite colours of whatever is under it.
+
 ## Changed
 
 - `Timeline::setGroupsMoveTogether(bool)` is replaced by `Timeline::setLinking(Linking)`.

@@ -49,6 +49,11 @@ inline std::uint32_t op(std::uint32_t s, std::uint32_t d, std::uint32_t sa, std:
         return s + d - mul255(s, d);
     } else if constexpr (M == BlendMode::Plus) {
         return std::min(s + d, 255u);
+    } else if constexpr (M == BlendMode::Difference) {
+        // Qt's: s + d - 2 min(s da, d sa) / 255 (the alpha channel is
+        // blended as source-over: see blendRow).
+        const std::uint32_t m = std::min(s * da, d * sa) + 128u;
+        return s + d - 2u * ((m + (m >> 8)) >> 8);
     } else {
         return s + mul255(d, 255u - sa);
     }
@@ -128,7 +133,12 @@ void blendRow(std::uint8_t *d, const std::uint8_t *s, int step, const std::uint8
             const std::uint32_t sa = s[3];
             const std::uint32_t da = d[3];
             for (int k = 0; k < 4; ++k) {
-                const std::uint32_t r = op<M>(s[k], d[k], sa, da);
+                std::uint32_t r = op<M>(s[k], d[k], sa, da);
+                if constexpr (M == BlendMode::Difference) {
+                    if (k == 3) {
+                        r = sa + da - mul255(sa, da);
+                    }
+                }
                 d[k] = c == 255 ? toByte(r) : toByte(mul255(r, c) + mul255(d[k], 255u - c));
             }
         }
@@ -146,6 +156,7 @@ BlendFn blendFor(BlendMode mode) noexcept {
     case BlendMode::Multiply: return blendRow<BlendMode::Multiply>;
     case BlendMode::Screen: return blendRow<BlendMode::Screen>;
     case BlendMode::Plus: return blendRow<BlendMode::Plus>;
+    case BlendMode::Difference: return blendRow<BlendMode::Difference>;
     }
     return blendRow<BlendMode::SourceOver>;
 }

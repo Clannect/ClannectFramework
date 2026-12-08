@@ -95,6 +95,21 @@ void solidFillsAndBlending() {
     check(near(at(grey, 0, 0), {128, 64, 0, 255}, 1), "multiply");
     check(near(at(grey, 1, 0), {255, 192, 128, 255}, 1), "screen");
 
+    // Difference: white inverts an opaque destination; black leaves it.
+    Image photo = canvas(3, 1, {200, 100, 30, 255});
+    {
+        RasterPaintBackend backend(photo);
+        Painter p(backend);
+        p.setBlendMode(BlendMode::Difference);
+        p.fillRect({0, 0, 1, 1}, rgba(255, 255, 255, 255));
+        p.fillRect({1, 0, 1, 1}, rgba(0, 0, 0, 255));
+        p.fillRect({2, 0, 1, 1}, rgba(255, 255, 255, 128));
+    }
+    check(near(at(photo, 0, 0), {55, 155, 225, 255}, 1), "difference with white inverts");
+    check(near(at(photo, 1, 0), {200, 100, 30, 255}, 1), "difference with black changes nothing");
+    // Premultiplied (128, 128, 128, 128): 128 + d - 2 d * 128 / 255, about 128.
+    check(near(at(photo, 2, 0), {127, 128, 128, 255}, 1), "half-transparent white meets halfway (grey)");
+
     Image half = canvas(4, 1);
     {
         RasterPaintBackend backend(half);
