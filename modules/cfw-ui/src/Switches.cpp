@@ -72,7 +72,7 @@ void ToggleSwitch::animateTo(float target) {
     }
     m_from = m_position;
     m_animStart = s->now();
-    if (!m_timer) {
+    if (!m_timer || !s->timerActive(m_timer)) {
         m_timer = s->startTimer(
             kFrame,
             [this] {
@@ -89,7 +89,7 @@ void ToggleSwitch::animateTo(float target) {
                     m_timer = 0;
                 }
             },
-            true);
+            true, *this);
     }
 }
 
@@ -337,7 +337,7 @@ void SegmentedControl::choose(int index) {
         m_highlightTo = segmentRect(index).x;
         m_highlightX = m_highlightFrom;
         m_animStart = s->now();
-        if (!m_timer) {
+        if (!m_timer || !s->timerActive(m_timer)) {
             m_timer = s->startTimer(
                 kFrame,
                 [this] {
@@ -355,7 +355,7 @@ void SegmentedControl::choose(int index) {
                     }
                     invalidatePaint();
                 },
-                true);
+                true, *this);
         }
     } else {
         m_highlightX = -1.0f;

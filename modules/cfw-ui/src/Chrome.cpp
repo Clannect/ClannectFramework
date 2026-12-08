@@ -415,7 +415,7 @@ void ProgressBar::paint(Painter &painter, const Theme &theme) {
         const float x = r.x - w + (r.width + w) * m_phase;
         painter.fillRect({x, r.y, w, r.height}, theme.accent);
         Surface *s = surface();
-        if (s && !m_timer) {
+        if (s && (!m_timer || !s->timerActive(m_timer))) {
             m_timerSurface = s;
             m_timer = s->startTimer(
                 std::chrono::milliseconds(16),
@@ -427,7 +427,7 @@ void ProgressBar::paint(Painter &painter, const Theme &theme) {
                     m_phase = std::fmod(m_phase + 0.012f, 1.0f);
                     invalidatePaint();
                 },
-                true);
+                true, *this);
         }
     } else {
         painter.fillRect({r.x, r.y, r.width * m_value, r.height}, theme.accent);

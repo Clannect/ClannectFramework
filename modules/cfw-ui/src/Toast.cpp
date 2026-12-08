@@ -78,10 +78,10 @@ void ToastHost::show(String text, Icon icon, Duration duration) {
 
 void ToastHost::ensureTimer() {
     Surface *s = surface();
-    if (!s || m_timer) {
+    if (!s || (m_timer && s->timerActive(m_timer))) {
         return;
     }
-    m_timer = s->startTimer(std::chrono::milliseconds(16), [this] { tick(); }, true);
+    m_timer = s->startTimer(std::chrono::milliseconds(16), [this] { tick(); }, true, *this);
 }
 
 void ToastHost::tick() {

@@ -286,6 +286,19 @@ void toggles() {
     toggle.describeAccessible(node);
     check(node.states.checkable && node.states.checked, "a checkable, checked switch to a screen reader");
     static_cast<void>(paint(surface));
+
+    // Removed (and destroyed) mid-animation, as when its panel is rebuilt
+    // from its own toggled signal: the animation's timer goes with it.
+    surface.setTheme(Theme::dark());
+    auto &panel = surface.root().add<Box>();
+    auto &doomed = panel.add<ToggleSwitch>(false, "Inverted colours");
+    surface.layout();
+    click(surface, doomed.rect().center());
+    check(surface.nextTimer().has_value(), "a toggled switch animates");
+    static_cast<void>(surface.root().remove(panel)); // destroyed here
+    check(!surface.nextTimer().has_value(), "removing it stops its animation");
+    time += std::chrono::milliseconds(50);
+    surface.runTimers(); // ran the dead switch's callback before
 }
 
 void segments() {

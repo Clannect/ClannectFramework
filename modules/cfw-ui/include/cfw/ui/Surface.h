@@ -145,7 +145,12 @@ public:
     // started from a callback first fires on a later runTimers().
     using TimerId = std::uint64_t;
     TimerId startTimer(Duration delay, std::function<void()> callback, bool repeat = false);
+    // A timer of `owner`'s (an animation): stopped when the owner, or a
+    // part of the tree it is in, is removed from this surface, so the
+    // callback never runs after the owner is gone.
+    TimerId startTimer(Duration delay, std::function<void()> callback, bool repeat, const Element &owner);
     void stopTimer(TimerId id);
+    [[nodiscard]] bool timerActive(TimerId id) const;
     void runTimers();
     [[nodiscard]] std::optional<TimePoint> nextTimer() const;
     std::function<TimePoint()> clock;
@@ -245,6 +250,7 @@ private:
         Duration interval;
         bool repeat;
         std::function<void()> callback;
+        const Element *owner = nullptr;
     };
     std::vector<Timer> m_timers;
     TimerId m_nextTimer = 1;

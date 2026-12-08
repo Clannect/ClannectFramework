@@ -80,5 +80,11 @@ Clannect Capture, and all of it is general-purpose. Before 1.0, the API may chan
 
 ## Fixed
 
+- **A crash when an animating control was removed.** A `ToggleSwitch` (or `SegmentedControl`, busy bar or
+  toast) removed while it animated, for example when its panel is rebuilt from its own `toggled` signal, left
+  its timer running, and the timer then called into the destroyed control. Timers can now have an owner
+  (`Surface::startTimer(..., owner)`), and the surface stops them when the owner leaves the tree. The
+  controls use this. `Surface::timerActive` is new.
+
 - GCC 13 at `-O3` reported a false array-bounds error in `Timeline::setSelectedClip`, which broke the Linux
   CI build.

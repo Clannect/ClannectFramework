@@ -375,6 +375,8 @@ void Surface::addDamage(const RectF &rect) {
 }
 
 void Surface::elementRemoved(Element &element) {
+    // Its animations stop: the element may be destroyed next.
+    std::erase_if(m_timers, [&element](const Timer &t) { return t.owner && contains(element, t.owner); });
     if (contains(element, m_hovered)) {
         // The hovered element goes (removed, hidden or disabled): the
         // pointer is no longer within it or any of its ancestors.
@@ -519,8 +521,18 @@ Surface::TimerId Surface::startTimer(Duration delay, std::function<void()> callb
     return id;
 }
 
+Surface::TimerId Surface::startTimer(Duration delay, std::function<void()> callback, bool repeat, const Element &owner) {
+    const TimerId id = startTimer(delay, std::move(callback), repeat);
+    m_timers.back().owner = &owner;
+    return id;
+}
+
 void Surface::stopTimer(TimerId id) {
     std::erase_if(m_timers, [id](const Timer &t) { return t.id == id; });
+}
+
+bool Surface::timerActive(TimerId id) const {
+    return std::any_of(m_timers.begin(), m_timers.end(), [id](const Timer &t) { return t.id == id; });
 }
 
 void Surface::runTimers() {
