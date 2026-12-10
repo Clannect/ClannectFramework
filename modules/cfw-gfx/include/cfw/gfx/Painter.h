@@ -67,6 +67,9 @@ public:
     void drawImage(const RectF &target, const Image &image, const RectF &source, const ImageOptions &options = {});
     // The whole image.
     void drawImage(const RectF &target, const Image &image, const ImageOptions &options = {});
+    // A video frame (YuvImage.h), whole or `source` of it.
+    void drawImage(const RectF &target, const YuvImage &image, const RectF &source, const ImageOptions &options = {});
+    void drawImage(const RectF &target, const YuvImage &image, const ImageOptions &options = {});
 
     // Draws laid-out text with the layout's top-left at `origin`. Under a
     // plain translation glyphs come from the glyph cache (masks at quarter-

@@ -9,6 +9,7 @@
 #include "cfw/image/Png.h"
 #include "cfw/image/RectPacker.h"
 #include "cfw/image/Resize.h"
+#include "cfw/image/YuvImage.h"
 
 #include <random>
 
@@ -263,7 +264,37 @@ void packsRectangles() {
 
 } // namespace
 
+// Video frames (NV12, BT.601 limited range) to RGBA: within one step of the
+// formula, every 2x2 block sharing its colour pair.
+void convertsYuv() {
+    YuvImage f;
+    f.resize(17, 9); // made even: 16 x 8
+    check(f.width == 16 && f.height == 8 && f.data.size() == 16 * 8 * 3 / 2, "a YUV frame is sized even");
+    std::mt19937 rng(5);
+    for (auto &b : f.data) {
+        b = std::uint8_t(rng() & 255u);
+    }
+    Image out;
+    check(toImage(f, out) && out.width() == 16 && out.height() == 8, "it converts to an image of its size");
+    int worst = 0;
+    for (std::uint32_t y = 0; y < 8; ++y) {
+        for (std::uint32_t x = 0; x < 16; ++x) {
+            const double Y = f.y()[y * 16 + x], U = f.uv()[(y / 2) * 16 + (x / 2) * 2] - 128.0, V = f.uv()[(y / 2) * 16 + (x / 2) * 2 + 1] - 128.0;
+            const double want[3] = {1.164 * (Y - 16) + 1.596 * V, 1.164 * (Y - 16) - 0.392 * U - 0.813 * V, 1.164 * (Y - 16) + 2.017 * U};
+            const std::uint8_t *p = out.pixels().data() + y * out.stride() + x * 4;
+            for (int c = 0; c < 3; ++c) {
+                worst = std::max(worst, std::abs(int(p[c]) - int(std::clamp(std::lround(want[c]), 0L, 255L))));
+            }
+            worst = std::max(worst, 255 - int(p[3]));
+        }
+    }
+    check(worst <= 1, "each pixel is within one step of BT.601");
+    YuvImage none;
+    check(!toImage(none, out), "an empty frame does not convert");
+}
+
 int main() {
+    convertsYuv();
     detectsFormatsFromContent();
     appliesExifOrientation();
     premultipliesAndBack();

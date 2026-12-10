@@ -24,6 +24,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "cfw/gfx/PaintBackend.h"
@@ -58,6 +59,10 @@ public:
                   const Transform2D &brushTransform, const CompositeState &state) override;
     void drawImage(const Image &image, const RectF &source, const RectF &target, const Transform2D &transform,
                    const ImageOptions &options, const CompositeState &state) override;
+    // Video frames go up as two small textures and are converted in the shader.
+    void drawYuvImage(const YuvImage &image, const RectF &source, const RectF &target, const Transform2D &transform,
+                      const ImageOptions &options, const CompositeState &state) override;
+    [[nodiscard]] bool prefersYuv() const noexcept override { return true; }
     void fillMasks(Span<const MaskBlit> masks, const Brush &brush, const Transform2D &brushTransform,
                    const CompositeState &state) override;
     void pushClipRect(const RectF &rect, const Transform2D &transform) override;
@@ -91,6 +96,11 @@ private:
         std::array<GLint, 24> uniforms{};
     };
     bool build();
+    // An image (RGBA, or NV12 when `yuv`) of w x h texels, put on the GPU by
+    // `upload` once it is known to be drawn.
+    void drawTextured(int w, int h, bool straight, bool yuv, const RectF &source, const RectF &target,
+                      const Transform2D &transform, const ImageOptions &options, const CompositeState &state,
+                      const std::function<void()> &upload);
     Program *program(int paintClass, int blendClass, bool clipped);
     void bindTarget();
     [[nodiscard]] Recti clipBox() const noexcept;
@@ -130,6 +140,8 @@ private:
     GLuint m_gradient = 0;
     GLuint m_image = 0;
     Vec2i m_imageSize{};
+    GLuint m_lumaTex = 0, m_chromaTex = 0; // a video frame's planes (drawYuvImage)
+    Vec2i m_yuvSize{};
 
     Rasterizer m_rasterizer;
     PainterPath m_scratch;

@@ -3,6 +3,7 @@
 // by a few steps: the GPU computes in floats). Skips without a display or
 // OpenGL.
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -145,6 +146,33 @@ int main() {
         p.rotate(-20);
         p.drawImage({-60, -45, 120, 90}, opaque);
     });
+    // A video frame (NV12): the GPU converts in its shader, the CPU first.
+    YuvImage frame;
+    frame.resize(64, 48);
+    for (std::uint32_t y = 0; y < 48; ++y) {
+        for (std::uint32_t x = 0; x < 64; ++x) {
+            frame.data[y * 64 + x] = std::uint8_t(16 + ((x / 3 + y / 5) % 2 ? 200 : (x * 3 + y) % 219));
+        }
+    }
+    for (std::uint32_t y = 0; y < 24; ++y) {
+        for (std::uint32_t x = 0; x < 32; ++x) {
+            frame.data[64 * 48 + y * 64 + x * 2] = std::uint8_t(16 + x * 7);
+            frame.data[64 * 48 + y * 64 + x * 2 + 1] = std::uint8_t(240 - y * 9);
+        }
+    }
+    compare(gpu, "video frames (YUV): scaled smooth and nearest, cropped, rotated", [&](Painter &p) {
+        p.drawImage({5, 5, 120, 90}, frame);
+        ImageOptions sharp;
+        sharp.smooth = false;
+        p.drawImage({130, 5, 64, 48}, frame, sharp);
+        p.drawImage({130, 60, 60, 40}, frame, RectF{10, 8, 30, 20});
+        p.save();
+        p.translate(70, 120);
+        p.rotate(12);
+        p.setOpacity(0.7f);
+        p.drawImage({-40, -20, 80, 40}, frame);
+        p.restore();
+    });
     compare(gpu, "rectangle and path clips", [&](Painter &p) {
         p.clipRect({20.4f, 10.6f, 150, 120});
         PainterPath round;
@@ -180,6 +208,31 @@ int main() {
             p.setOpacity(0.6f);
             p.drawImage({10.5f, 10.5f, 60, 45}, straight);
         });
+    }
+    // A 1440 x 810 video frame each paint, RGBA against YUV (upload and draw).
+    {
+        Image big = Image::create(1440, 810, AlphaMode::Premultiplied).value();
+        YuvImage bigYuv;
+        bigYuv.resize(1440, 810);
+        const auto time = [&](bool asYuv) {
+            Image sync;
+            gpu.resize({kW, kH});
+            gpu.readBack({0, 0, 1, 1}, sync);
+            const auto begin = std::chrono::steady_clock::now();
+            for (int i = 0; i < 30; ++i) {
+                gpu.resize({kW, kH});
+                Painter p(gpu);
+                if (asYuv) {
+                    p.drawImage({0, 0, float(kW), float(kH)}, bigYuv);
+                } else {
+                    p.drawImage({0, 0, float(kW), float(kH)}, big);
+                }
+            }
+            gpu.readBack({0, 0, 1, 1}, sync);
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count() / 30.0;
+        };
+        const double rgba = time(false), yuvMs = time(true);
+        std::printf("  a 1440x810 video frame: %.2f ms as RGBA, %.2f ms as YUV\n", rgba, yuvMs);
     }
     // Read-back sees what was painted.
     gpu.resize({kW, kH});

@@ -17,6 +17,7 @@
 #include "cfw/gfx/BlendMode.h"
 #include "cfw/gfx/Brush.h"
 #include "cfw/gfx/ImageOptions.h"
+#include "cfw/image/YuvImage.h"
 
 namespace cfw {
 
@@ -45,6 +46,14 @@ public:
     virtual void drawImage(const Image &image, const RectF &source, const RectF &target,
                            const Transform2D &transform, const ImageOptions &options,
                            const CompositeState &state) = 0;
+
+    // The same for a video frame (YuvImage.h). By default it is converted
+    // to RGBA and drawn as an image; a GPU backend converts in its shader.
+    virtual void drawYuvImage(const YuvImage &image, const RectF &source, const RectF &target,
+                              const Transform2D &transform, const ImageOptions &options, const CompositeState &state);
+    // Whether drawYuvImage() is cheaper than converting first (callers that
+    // decode video can then ask the decoder for YUV).
+    [[nodiscard]] virtual bool prefersYuv() const noexcept { return false; }
 
     // Fills 8-bit coverage masks (glyph images) placed at whole pixels with
     // `brush`: each mask's rows cover its target rectangle.

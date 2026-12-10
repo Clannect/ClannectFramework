@@ -144,6 +144,26 @@ void Painter::drawImage(const RectF &target, const Image &image, const ImageOpti
               RectF{0.0f, 0.0f, static_cast<float>(image.width()), static_cast<float>(image.height())}, options);
 }
 
+void Painter::drawImage(const RectF &target, const YuvImage &image, const RectF &source, const ImageOptions &options) {
+    if (image.empty()) {
+        return;
+    }
+    m_backend.drawYuvImage(image, source, target, m_state.transform, options, m_state.composite);
+}
+
+void Painter::drawImage(const RectF &target, const YuvImage &image, const ImageOptions &options) {
+    drawImage(target, image,
+              RectF{0.0f, 0.0f, static_cast<float>(image.width), static_cast<float>(image.height)}, options);
+}
+
+void PaintBackend::drawYuvImage(const YuvImage &image, const RectF &source, const RectF &target, const Transform2D &transform,
+                                const ImageOptions &options, const CompositeState &state) {
+    thread_local Image converted;
+    if (toImage(image, converted)) {
+        drawImage(converted, source, target, transform, options, state);
+    }
+}
+
 // ---- Text ----
 
 namespace {

@@ -275,6 +275,9 @@ inline constexpr GLenum GL_RG = 0x8227;
 #ifndef GL_R8
 inline constexpr GLenum GL_R8 = 0x8229;
 #endif
+#ifndef GL_RG8
+inline constexpr GLenum GL_RG8 = 0x822B;
+#endif
 #ifndef GL_RGB8
 inline constexpr GLenum GL_RGB8 = 0x8051;
 #endif

@@ -66,6 +66,8 @@ uniform int uStraight;
 uniform vec4 uTint;
 uniform int uMode;
 uniform sampler2D uDst;
+uniform int uYuv;           // the image is NV12: Y in uImage (R8), UV in uChroma (RG8)
+uniform sampler2D uChroma;
 
 int wrapIndex(int i, int begin, int period) {
     int m = (i - begin) % period;
@@ -81,7 +83,15 @@ int texY(int i) {
     return uTile == 1 ? wrapIndex(i, r.y, r.w - r.y) : clamp(i, r.y, r.w - 1);
 }
 vec4 texel(int x, int y) {
-    vec4 q = texelFetch(uImage, ivec2(texX(x), texY(y)), 0);
+    ivec2 at = ivec2(texX(x), texY(y));
+    if (uYuv == 1) {
+        // BT.601 limited range, as YuvImage.cpp (1/1024ths).
+        float c = (texelFetch(uImage, at, 0).r * 255.0 - 16.0) * 1192.0 + 512.0;
+        vec2 uv = texelFetch(uChroma, at / 2, 0).rg * 255.0 - 128.0;
+        vec3 rgb = floor(vec3(c + 1634.0 * uv.y, c - 401.0 * uv.x - 833.0 * uv.y, c + 2066.0 * uv.x) / 1024.0);
+        return vec4(clamp(rgb, 0.0, 255.0) / 255.0, 1.0);
+    }
+    vec4 q = texelFetch(uImage, at, 0);
     if (uStraight == 1) q.rgb *= q.a;
     return q;
 }
@@ -190,16 +200,16 @@ void main() {
 
 enum Uniform {
     uSize, uMaskTex, uClipTex, uPaint, uInverse, uAffine, uGradient,
-    uSpread, uGrad, uGrad2, uImage, uImageRect, uSmooth, uTile, uStraight, uTint, uMode, uDst, kUniformCount
+    uSpread, uGrad, uGrad2, uImage, uImageRect, uSmooth, uTile, uStraight, uTint, uMode, uDst, uYuv, uChroma, kUniformCount
 };
 constexpr const char *kUniformNames[] = {
     "uSize", "uMaskTex", "uClipTex", "uPaint", "uInverse",
     "uAffine", "uGradient", "uSpread", "uGrad", "uGrad2", "uImage", "uImageRect", "uSmooth", "uTile", "uStraight",
-    "uTint", "uMode", "uDst"};
+    "uTint", "uMode", "uDst", "uYuv", "uChroma"};
 static_assert(sizeof kUniformNames / sizeof *kUniformNames == kUniformCount);
 
 // Texture units.
-constexpr int kUnitImage = 0, kUnitMask = 1, kUnitClip = 2, kUnitGradient = 3, kUnitDst = 4;
+constexpr int kUnitImage = 0, kUnitMask = 1, kUnitClip = 2, kUnitGradient = 3, kUnitDst = 4, kUnitChroma = 5;
 
 inline std::uint32_t mul255(std::uint32_t x, std::uint32_t y) noexcept {
     const std::uint32_t t = x * y + 128u;
@@ -270,7 +280,7 @@ struct GlPaintBackend::Paint {
     std::array<float, 4> grad{};
     std::array<float, 2> grad2{};
     std::array<int, 4> rect{};
-    bool smooth = false, tile = false, straight = false;
+    bool smooth = false, tile = false, straight = false, yuv = false;
     std::array<float, 4> tint{1, 1, 1, 1};
 };
 
@@ -281,7 +291,7 @@ GlPaintBackend::GlPaintBackend(const GlFunctions &gl) : m_gl(gl) {
 }
 
 GlPaintBackend::~GlPaintBackend() {
-    const GLuint textures[] = {m_color, m_dstColor, m_atlas, m_clipTexture, m_gradient, m_image};
+    const GLuint textures[] = {m_color, m_dstColor, m_atlas, m_clipTexture, m_gradient, m_image, m_lumaTex, m_chromaTex};
     for (GLuint t : textures) {
         if (t) {
             m_gl.DeleteTextures(1, &t);
@@ -346,6 +356,7 @@ GlPaintBackend::Program *GlPaintBackend::program(int paintClass, int blendClass,
     m_gl.Uniform1i(p.uniforms[uClipTex], kUnitClip);
     m_gl.Uniform1i(p.uniforms[uGradient], kUnitGradient);
     m_gl.Uniform1i(p.uniforms[uDst], kUnitDst);
+    m_gl.Uniform1i(p.uniforms[uChroma], kUnitChroma);
     return &p;
 }
 
@@ -688,6 +699,7 @@ void GlPaintBackend::drawVertices(const Paint &paint, BlendMode blend, const std
         m_gl.Uniform1i(u[uSmooth], paint.smooth ? 1 : 0);
         m_gl.Uniform1i(u[uTile], paint.tile ? 1 : 0);
         m_gl.Uniform1i(u[uStraight], paint.straight ? 1 : 0);
+        m_gl.Uniform1i(u[uYuv], paint.yuv ? 1 : 0);
         m_gl.Uniform4f(u[uImageRect], float(paint.rect[0]), float(paint.rect[1]), float(paint.rect[2]),
                        float(paint.rect[3]));
     }
@@ -698,7 +710,9 @@ void GlPaintBackend::drawVertices(const Paint &paint, BlendMode blend, const std
     m_gl.ActiveTexture(GL_TEXTURE0 + kUnitGradient);
     m_gl.BindTexture(GL_TEXTURE_2D, m_gradient);
     m_gl.ActiveTexture(GL_TEXTURE0 + kUnitImage);
-    m_gl.BindTexture(GL_TEXTURE_2D, m_image);
+    m_gl.BindTexture(GL_TEXTURE_2D, paint.yuv ? m_lumaTex : m_image);
+    m_gl.ActiveTexture(GL_TEXTURE0 + kUnitChroma);
+    m_gl.BindTexture(GL_TEXTURE_2D, m_chromaTex);
     m_gl.ActiveTexture(GL_TEXTURE0 + kUnitDst);
     m_gl.BindTexture(GL_TEXTURE_2D, m_dstColor);
 
@@ -851,8 +865,59 @@ void GlPaintBackend::fillMasks(Span<const MaskBlit> masks, const Brush &brush, c
 void GlPaintBackend::drawImage(const Image &image, const RectF &source, const RectF &target,
                                const Transform2D &transform, const ImageOptions &options,
                                const CompositeState &state) {
+    if (image.empty()) {
+        return;
+    }
+    const int w = int(image.width()), h = int(image.height());
+    drawTextured(w, h, image.alphaMode() != AlphaMode::Premultiplied, false, source, target, transform, options, state, [&] {
+        m_gl.ActiveTexture(GL_TEXTURE0 + kUnitImage);
+        if (!m_image || m_imageSize.x != w || m_imageSize.y != h) {
+            if (m_image) {
+                m_gl.DeleteTextures(1, &m_image);
+            }
+            m_image = makeTexture(m_gl, GL_RGBA8, GL_RGBA, w, h);
+            m_imageSize = {w, h};
+        }
+        m_gl.BindTexture(GL_TEXTURE_2D, m_image);
+        m_gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        m_gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, image.pixels().data());
+    });
+}
+
+void GlPaintBackend::drawYuvImage(const YuvImage &image, const RectF &source, const RectF &target,
+                                  const Transform2D &transform, const ImageOptions &options, const CompositeState &state) {
+    if (image.empty()) {
+        return;
+    }
+    const int w = int(image.width), h = int(image.height);
+    drawTextured(w, h, false, true, source, target, transform, options, state, [&] {
+        if (!m_lumaTex || m_yuvSize.x != w || m_yuvSize.y != h) {
+            const GLuint old[] = {m_lumaTex, m_chromaTex};
+            if (m_lumaTex) {
+                m_gl.DeleteTextures(2, old);
+            }
+            m_gl.ActiveTexture(GL_TEXTURE0 + kUnitImage);
+            m_lumaTex = makeTexture(m_gl, GL_R8, GL_RED, w, h);
+            m_gl.ActiveTexture(GL_TEXTURE0 + kUnitChroma);
+            m_chromaTex = makeTexture(m_gl, GL_RG8, GL_RG, w / 2, h / 2);
+            m_yuvSize = {w, h};
+        }
+        m_gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        m_gl.ActiveTexture(GL_TEXTURE0 + kUnitChroma);
+        m_gl.BindTexture(GL_TEXTURE_2D, m_chromaTex);
+        m_gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w / 2, h / 2, GL_RG, GL_UNSIGNED_BYTE, image.uv());
+        m_gl.ActiveTexture(GL_TEXTURE0 + kUnitImage);
+        m_gl.BindTexture(GL_TEXTURE_2D, m_lumaTex);
+        m_gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_BYTE, image.y());
+        m_gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    });
+}
+
+void GlPaintBackend::drawTextured(int w, int h, bool straight, bool yuv, const RectF &source, const RectF &target,
+                                  const Transform2D &transform, const ImageOptions &options, const CompositeState &state,
+                                  const std::function<void()> &upload) {
     const Recti box = clipBox();
-    if (!valid() || image.empty() || box.isEmpty() || !(target.width > 0.0f) || !(target.height > 0.0f) ||
+    if (!valid() || w <= 0 || h <= 0 || box.isEmpty() || !(target.width > 0.0f) || !(target.height > 0.0f) ||
         !(source.width > 0.0f) || !(source.height > 0.0f) || !finite(source) || !finite(target) ||
         !std::isfinite(options.tileSize.x) || !std::isfinite(options.tileSize.y)) {
         return;
@@ -860,8 +925,8 @@ void GlPaintBackend::drawImage(const Image &image, const RectF &source, const Re
     Paint paint;
     paint.kind = 3;
     paint.smooth = options.smooth;
-    paint.straight = image.alphaMode() != AlphaMode::Premultiplied;
-    const int w = int(image.width()), h = int(image.height());
+    paint.straight = straight;
+    paint.yuv = yuv;
     const auto texel = [](double v, int limit) { return int(std::clamp(v, 0.0, double(limit))); };
     const int x0 = texel(std::floor(source.x), w), y0 = texel(std::floor(source.y), h);
     const int x1 = texel(std::ceil(source.right()), w), y1 = texel(std::ceil(source.bottom()), h);
@@ -889,17 +954,7 @@ void GlPaintBackend::drawImage(const Image &image, const RectF &source, const Re
         paint.tint = premultiplied(t);
     }
     // The image's pixels, as they are now.
-    m_gl.ActiveTexture(GL_TEXTURE0 + kUnitImage);
-    if (!m_image || m_imageSize.x != w || m_imageSize.y != h) {
-        if (m_image) {
-            m_gl.DeleteTextures(1, &m_image);
-        }
-        m_image = makeTexture(m_gl, GL_RGBA8, GL_RGBA, w, h);
-        m_imageSize = {w, h};
-    }
-    m_gl.BindTexture(GL_TEXTURE_2D, m_image);
-    m_gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    m_gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, image.pixels().data());
+    upload();
 
     m_quads.clear();
     if (axisAligned(transform)) {

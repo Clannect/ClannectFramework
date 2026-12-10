@@ -16,6 +16,7 @@ cfw_add_module(cfw-image
         src/WebP.cpp
         src/WebPLossless.cpp
         src/WebPLossy.cpp
+        src/YuvImage.cpp
     DEPENDS
         cfw-core
 )
