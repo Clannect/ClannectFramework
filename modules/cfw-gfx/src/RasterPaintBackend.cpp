@@ -231,6 +231,7 @@ RasterPaintBackend::RasterPaintBackend(Image &target) : m_target(target) {
     m_width = static_cast<int>(m_target.width());
     m_height = static_cast<int>(m_target.height());
     m_coverage.resize(static_cast<std::size_t>(m_width));
+    m_full.assign(static_cast<std::size_t>(m_width), 255);
     m_pixels.resize(static_cast<std::size_t>(m_width) * 4u);
 }
 
@@ -332,6 +333,42 @@ void RasterPaintBackend::fillPath(const PainterPath &path, const Transform2D &tr
     Source source;
     if (brush.isNone() || clipBox().isEmpty() || !makeSource(brush, brushTransform, source)) {
         return;
+    }
+    // A rectangle on whole pixels covers them fully: no rasterizer (the
+    // pixels are the same).
+    RectF rect;
+    if (transform.isAffine() && transform(0, 1) == 0.0 && transform(1, 0) == 0.0 && path.isRect(rect)) {
+        const RectF r = transform.mapRect(rect);
+        const auto whole = [](float v) { return std::isfinite(v) && std::abs(v) < 1e8f && v == std::floor(v); };
+        if (whole(r.x) && whole(r.y) && whole(r.right()) && whole(r.bottom())) {
+            const int opacity = static_cast<int>(std::lround(std::clamp(state.opacity, 0.0f, 1.0f) * 256.0f));
+            const Recti box = clipBox();
+            const int x0 = std::max(static_cast<int>(r.x), box.x);
+            const int x1 = std::min(static_cast<int>(r.right()), box.right());
+            const int y0 = std::max(static_cast<int>(r.y), box.y);
+            const int y1 = std::min(static_cast<int>(r.bottom()), box.bottom());
+            if (opacity == 0 || x0 >= x1) {
+                return;
+            }
+            // An opaque colour over or in place of what is there: the pixel
+            // is the colour, row after row.
+            if (source.kind == SourceKind::Solid && source.color[3] == 255 && opacity == 256 && clipMask() == nullptr &&
+                (state.blend == BlendMode::SourceOver || state.blend == BlendMode::Source)) {
+                std::uint32_t colour;
+                std::memcpy(&colour, source.color.data(), 4);
+                for (int y = y0; y < y1; ++y) {
+                    auto *row = reinterpret_cast<std::uint32_t *>(m_target.pixels().data() +
+                                                                  static_cast<std::size_t>(y) * m_target.stride()) +
+                                x0;
+                    std::fill_n(row, x1 - x0, colour);
+                }
+                return;
+            }
+            for (int y = y0; y < y1; ++y) {
+                paintSpan(source, state, opacity, y, x0, x1 - x0, m_full.data());
+            }
+            return;
+        }
     }
     m_rasterizer.reset(m_width, m_height);
     m_rasterizer.addPath(path, transform);
@@ -437,6 +474,10 @@ void RasterPaintBackend::fetch(const Source &s, int y, int x, int count, std::ui
     const double du = m(0, 0);
     const double dv = m(1, 0);
     const double dw = m(2, 0);
+    if (s.kind == SourceKind::Image && s.affine && dv == 0.0 && !s.tile) {
+        fetchImageRow(s, u, v, du, count, out);
+        return;
+    }
 
     for (int i = 0; i < count; ++i, u += du, v += dv, w += dw, out += 4) {
         double gx = u;
@@ -531,6 +572,106 @@ void RasterPaintBackend::fetch(const Source &s, int y, int x, int count, std::ui
         }
         for (int k = 0; k < 4; ++k) {
             out[k] = toByte(r[k]);
+        }
+    }
+}
+
+void RasterPaintBackend::fetchImageRow(const Source &s, double u, double v, double du, int count,
+                                       std::uint8_t *out) const {
+    // The arithmetic of fetch()'s image case, with the row work hoisted.
+    const Image &img = *s.image;
+    const std::size_t stride = img.stride();
+    const std::uint8_t *base = img.pixels().data();
+    if (!std::isfinite(v) || std::abs(v) > 1e9) {
+        std::memset(out, 0, static_cast<std::size_t>(count) * 4u);
+        return;
+    }
+    std::uint32_t fy = 0;
+    const std::uint8_t *rowA = nullptr;
+    const std::uint8_t *rowB = nullptr;
+    if (s.smooth) {
+        const double fyd = v - 0.5;
+        const double fly = std::floor(fyd);
+        fy = static_cast<std::uint32_t>((fyd - fly) * 256.0);
+        const int iy = static_cast<int>(fly);
+        rowA = base + static_cast<std::size_t>(std::clamp(iy, s.y0, s.y1 - 1)) * stride;
+        rowB = base + static_cast<std::size_t>(std::clamp(iy + 1, s.y0, s.y1 - 1)) * stride;
+    } else {
+        rowA = base + static_cast<std::size_t>(std::clamp(static_cast<int>(std::floor(v)), s.y0, s.y1 - 1)) * stride;
+    }
+    const auto texel = [&](const std::uint8_t *row, int tx, std::uint32_t *p) {
+        const std::uint8_t *q = row + static_cast<std::size_t>(tx) * 4u;
+        if (s.straight) {
+            p[0] = mul255(q[0], q[3]);
+            p[1] = mul255(q[1], q[3]);
+            p[2] = mul255(q[2], q[3]);
+        } else {
+            p[0] = q[0];
+            p[1] = q[1];
+            p[2] = q[2];
+        }
+        p[3] = q[3];
+    };
+    // The columns, worked out once for every row that starts at the same u.
+    const std::array<int, 3> key{s.x0, s.x1, s.smooth ? 1 : 0};
+    if (m_columnCount != count || m_columnU != u || m_columnStep != du || m_columnKey != key) {
+        m_columnA.resize(static_cast<std::size_t>(count));
+        m_columnB.resize(static_cast<std::size_t>(count));
+        m_columnWeight.resize(static_cast<std::size_t>(count));
+        double gx = u;
+        for (int i = 0; i < count; ++i, gx += du) {
+            const std::size_t k = static_cast<std::size_t>(i);
+            if (!std::isfinite(gx) || std::abs(gx) > 1e9) {
+                m_columnA[k] = -1;
+                continue;
+            }
+            if (!s.smooth) {
+                m_columnA[k] = std::clamp(static_cast<int>(std::floor(gx)), s.x0, s.x1 - 1);
+                continue;
+            }
+            const double fxd = gx - 0.5;
+            const double flx = std::floor(fxd);
+            m_columnWeight[k] = static_cast<std::uint32_t>((fxd - flx) * 256.0);
+            const int ix = static_cast<int>(flx);
+            m_columnA[k] = std::clamp(ix, s.x0, s.x1 - 1);
+            m_columnB[k] = std::clamp(ix + 1, s.x0, s.x1 - 1);
+        }
+        m_columnCount = count;
+        m_columnU = u;
+        m_columnStep = du;
+        m_columnKey = key;
+    }
+    for (int i = 0; i < count; ++i, out += 4) {
+        const std::size_t k = static_cast<std::size_t>(i);
+        const int ax = m_columnA[k];
+        if (ax < 0) {
+            std::memset(out, 0, 4);
+            continue;
+        }
+        std::uint32_t r[4];
+        if (!s.smooth) {
+            texel(rowA, ax, r);
+        } else {
+            const std::uint32_t fx = m_columnWeight[k];
+            const int bx = m_columnB[k];
+            std::uint32_t p00[4], p10[4], p01[4], p11[4];
+            texel(rowA, ax, p00);
+            texel(rowA, bx, p10);
+            texel(rowB, ax, p01);
+            texel(rowB, bx, p11);
+            for (int j = 0; j < 4; ++j) {
+                const std::uint32_t top = p00[j] * (256u - fx) + p10[j] * fx;
+                const std::uint32_t bottom = p01[j] * (256u - fx) + p11[j] * fx;
+                r[j] = (top * (256u - fy) + bottom * fy + 32768u) >> 16;
+            }
+        }
+        if (s.tinted) {
+            for (int j = 0; j < 4; ++j) {
+                r[j] = mul255(r[j], s.tint[static_cast<std::size_t>(j)]);
+            }
+        }
+        for (int j = 0; j < 4; ++j) {
+            out[j] = toByte(r[j]);
         }
     }
 }

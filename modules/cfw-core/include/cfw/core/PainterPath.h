@@ -68,6 +68,10 @@ public:
     // Bounds of every point, control points included (a cheap superset of
     // the curve's bounds). Empty for an empty path.
     [[nodiscard]] RectF controlBounds() const noexcept;
+    // Whether the path is one axis-aligned rectangle, as addRect() makes
+    // it (four corners, closed or back at the start): its area in `out`.
+    // Backends fill such paths without a rasterizer.
+    [[nodiscard]] bool isRect(RectF &out) const noexcept;
 
     // A copy with every point mapped. Exact for affine transforms; for a
     // perspective transform, flatten first (curves do not stay curves).

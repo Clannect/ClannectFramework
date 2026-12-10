@@ -361,6 +361,20 @@ void pensAndHostileInput() {
     check(near(at(hostile, 8, 8), {0, 255, 0, 255}), "a huge rectangle covers the target; NaN and degenerate draw nothing");
 }
 
+// Unrotated images reuse their sampling columns from row to row: a second
+// image drawn over the same pixels samples its own.
+void imageColumns() {
+    Image red = canvas(8, 2, {255, 0, 0, 255});
+    Image blue = canvas(2, 8, {0, 0, 255, 255});
+    Image target = canvas(16, 16);
+    RasterPaintBackend backend(target);
+    Painter p(backend);
+    p.drawImage({0, 0, 16, 16}, red);
+    p.drawImage({0, 0, 16, 16}, blue);
+    check(near(at(target, 15, 15), {0, 0, 255, 255}) && near(at(target, 0, 0), {0, 0, 255, 255}),
+          "a second image over the same pixels is sampled from its own columns");
+}
+
 } // namespace
 
 int main() {
@@ -370,5 +384,6 @@ int main() {
     gradients();
     images();
     pensAndHostileInput();
+    imageColumns();
     return cfw::test::finish("PainterTest");
 }

@@ -245,39 +245,6 @@ GLuint makeTexture(const GlFunctions &gl, GLenum internal, GLenum format, int wi
     return t;
 }
 
-// Whether `path` is one axis-aligned rectangle (as addRect makes it).
-bool asRect(const PainterPath &path, RectF &out) {
-    using V = PainterPath::Verb;
-    const Span<const V> verbs = path.verbs();
-    const Span<const Vec2> p = path.points();
-    if (verbs.size() < 4 || verbs.size() > 6 || verbs[0] != V::Move || p.size() < 4) {
-        return false;
-    }
-    std::size_t lines = 0;
-    for (std::size_t i = 1; i < verbs.size(); ++i) {
-        if (verbs[i] == V::Line) {
-            ++lines;
-        } else if (verbs[i] != V::Close || i + 1 != verbs.size()) {
-            return false;
-        }
-    }
-    if (lines < 3 || lines > 4 || p.size() != lines + 1) {
-        return false;
-    }
-    if (lines == 4 && !(p[4].x == p[0].x && p[4].y == p[0].y)) {
-        return false;
-    }
-    const bool a = p[0].x == p[1].x && p[1].y == p[2].y && p[2].x == p[3].x && p[3].y == p[0].y;
-    const bool b = p[0].y == p[1].y && p[1].x == p[2].x && p[2].y == p[3].y && p[3].x == p[0].x;
-    if (!a && !b) {
-        return false;
-    }
-    const float x0 = std::min({p[0].x, p[1].x, p[2].x}), x1 = std::max({p[0].x, p[1].x, p[2].x});
-    const float y0 = std::min({p[0].y, p[1].y, p[2].y}), y1 = std::max({p[0].y, p[1].y, p[2].y});
-    out = {x0, y0, x1 - x0, y1 - y0};
-    return true;
-}
-
 bool axisAligned(const Transform2D &t) { return t.isAffine() && t(0, 1) == 0.0 && t(1, 0) == 0.0; }
 
 bool finite(const RectF &r) {
@@ -776,7 +743,7 @@ void GlPaintBackend::fillPath(const PainterPath &path, const Transform2D &transf
     }
     m_quads.clear();
     RectF rect;
-    if (axisAligned(transform) && asRect(path, rect)) {
+    if (axisAligned(transform) && path.isRect(rect)) {
         const RectF mapped = transform.mapRect(rect);
         if (!finite(mapped)) {
             return;

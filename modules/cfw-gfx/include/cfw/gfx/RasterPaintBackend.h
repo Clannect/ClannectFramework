@@ -62,6 +62,9 @@ private:
     void paintSpan(const Source &source, const CompositeState &state, int opacity, int y, int begin, int count,
                    const std::uint8_t *coverage);
     void fetch(const Source &source, int y, int x, int count, std::uint8_t *out) const;
+    // fetch() for an image whose rows map to image rows (no rotation or
+    // shear): the row's two source rows are found once.
+    void fetchImageRow(const Source &source, double u, double v, double du, int count, std::uint8_t *out) const;
 
     Image &m_target;
     int m_width = 0;
@@ -71,6 +74,16 @@ private:
     std::vector<ClipLevel> m_clips;
     std::vector<std::vector<std::uint8_t>> m_masks;
     std::vector<std::uint8_t> m_coverage; // one row
+    std::vector<std::uint8_t> m_full;     // one row of full coverage
+    // fetchImageRow's columns (each row of an unrotated image samples the
+    // same ones): left and right texel (-1: none) and weight.
+    mutable std::vector<int> m_columnA;
+    mutable std::vector<int> m_columnB;
+    mutable std::vector<std::uint32_t> m_columnWeight;
+    mutable double m_columnU = 0.0;
+    mutable double m_columnStep = 0.0;
+    mutable int m_columnCount = -1;
+    mutable std::array<int, 3> m_columnKey{}; // the image's x0, x1 and smoothing
     std::vector<std::uint8_t> m_pixels;   // one row of source pixels
     std::array<std::uint8_t, 1024 * 4> m_gradient{};
 };

@@ -194,6 +194,37 @@ void PainterPath::addPath(const PainterPath &other) {
     }
 }
 
+bool PainterPath::isRect(RectF &out) const noexcept {
+    const std::size_t n = m_verbs.size();
+    if (n < 4 || n > 6 || m_verbs[0] != Verb::Move) {
+        return false;
+    }
+    std::size_t lines = 0;
+    for (std::size_t i = 1; i < n; ++i) {
+        if (m_verbs[i] == Verb::Line) {
+            ++lines;
+        } else if (m_verbs[i] != Verb::Close || i + 1 != n) {
+            return false;
+        }
+    }
+    const std::vector<Vec2> &p = m_points;
+    if (lines < 3 || lines > 4 || p.size() != lines + 1) {
+        return false;
+    }
+    if (lines == 4 && !(p[4].x == p[0].x && p[4].y == p[0].y)) {
+        return false;
+    }
+    const bool a = p[0].x == p[1].x && p[1].y == p[2].y && p[2].x == p[3].x && p[3].y == p[0].y;
+    const bool b = p[0].y == p[1].y && p[1].x == p[2].x && p[2].y == p[3].y && p[3].x == p[0].x;
+    if (!a && !b) {
+        return false;
+    }
+    const float x0 = std::min(p[0].x, p[2].x), x1 = std::max(p[0].x, p[2].x);
+    const float y0 = std::min(p[0].y, p[2].y), y1 = std::max(p[0].y, p[2].y);
+    out = {x0, y0, x1 - x0, y1 - y0};
+    return true;
+}
+
 RectF PainterPath::controlBounds() const noexcept {
     if (m_points.empty()) {
         return {};

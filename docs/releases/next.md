@@ -89,6 +89,14 @@ Clannect Capture, and all of it is general-purpose. Before 1.0, the API may chan
   longer lays the whole window out again. A running clock in Clannect Capture's editor went from a full
   layout every frame (about 14 ms) to none.
 
+- **Faster CPU painting of images and rectangles, with byte-identical pixels.**
+  - Unrotated images work out their sampling columns once per draw instead of once per pixel. Scaling a
+    1920×1200 frame to a 596×373 preview went from 3.5 ms to 1.6 ms, and to the full window from 18.8 ms to
+    8.4 ms.
+  - Rectangles on whole pixels skip the rasterizer, and opaque ones are written row by row: a full-window fill
+    went from 0.57 ms to 0.21 ms, and a timeline waveform of small bars from 1.55 ms to 0.18 ms.
+  - `PainterPath::isRect` is new.
+
 - **Gradients constant along a row are 8× faster.** A top-to-bottom gradient, for example, is now filled
   with one colour per row instead of being worked out pixel by pixel. The pixels are byte-identical to
   before. A full 1440×900 gradient went from 4.4 ms to 0.56 ms; Qt 6.11's raster engine takes 0.16 ms.
