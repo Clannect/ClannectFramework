@@ -71,6 +71,15 @@ Clannect Capture, and all of it is general-purpose. Before 1.0, the API may chan
 
 ## Faster
 
+- **Windows can paint on the GPU.** `GlPaintBackend` paints with OpenGL 3.3, and
+  `UiWindow::create(options, theme, UiWindow::Renderer::Gpu)` uses it, falling back to the CPU without
+  OpenGL. `CFW_GPU=1` or `0` overrides the choice.
+  - Every primitive, brush, clip and blend mode works on the GPU, within 2 steps of 255 per channel of the
+    CPU backend in the new `GlPaintBackendTest`.
+  - Clannect Capture's editor paints a full 1440×900 frame in 7.6 ms instead of 18.6 ms, and the start screen
+    in 2.4 ms instead of 3.3 ms.
+  - See decision 0020 for how it works and what is left.
+
 - **X11 presents through MIT-SHM.** The X server reads the frame from a shared memory segment instead of
   receiving it over the socket.
   - `libXext` is loaded at run time, like `libXi`.

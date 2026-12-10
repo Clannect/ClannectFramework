@@ -82,5 +82,32 @@ int main() {
     ui->setCloseHandler({});
     ui->window().closeRequested.emit();
     check(!ui->isOpen(), "closing the window ends the app loop");
+
+    // The same window painted by the GPU, where there is OpenGL: what it
+    // shows matches the CPU's frame (the right way up).
+    auto gpuCreated = UiWindow::create({"UiWindow GPU test", {240, 120}, true, true},
+                                       Theme::dark().withSystemFonts(), UiWindow::Renderer::Gpu);
+    if (gpuCreated && gpuCreated.value()->usesGpu()) {
+        std::unique_ptr<UiWindow> gpu = std::move(gpuCreated).value();
+        Stack &col = static_cast<Stack &>(
+            gpu->surface().root().add(std::make_unique<Stack>(Stack::Direction::Column, 8.0f, 10.0f)));
+        Button &top = col.add<Button>("Top");
+        for (int i = 0; i < 20; ++i) {
+            processEvents(std::chrono::milliseconds(10));
+            gpu->frame();
+        }
+        gpu->window().pointer.emit(at(PointerEvent::Type::Move, top.rect().center()));
+        check(gpu->frame(), "the GPU window repaints a hover");
+        auto gpuShot = gpu->window().capture();
+        if (gpuShot) {
+            const float ratio = gpu->window().devicePixelRatio();
+            const std::uint8_t *p = gpuShot.value().row(std::uint32_t((top.rect().y + 3) * ratio)).data() +
+                                    std::size_t((top.rect().x + 3) * ratio) * 4;
+            checkEqual(Color::fromRgba8(p[0], p[1], p[2]), gpu->surface().theme().controlHover,
+                       "the GPU window shows the hovered button where it is");
+        }
+    } else {
+        std::printf("UiWindowTest: GPU part skipped (no OpenGL)\n");
+    }
     return cfw::test::finish("UiWindowTest");
 }

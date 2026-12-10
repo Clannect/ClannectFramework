@@ -28,10 +28,18 @@ namespace cfw {
 namespace detail {
 class AccessibilityBridge;
 }
+class GlContext;
+struct GlFunctions;
+class GlPaintBackend;
 
 class UiWindow {
 public:
-    [[nodiscard]] static Result<std::unique_ptr<UiWindow>> create(const WindowOptions &options, Theme theme);
+    // Who paints: the CPU (RasterPaintBackend, presented as an image) or
+    // the GPU (GlPaintBackend, OpenGL 3.3). Gpu falls back to the CPU when
+    // OpenGL is missing. CFW_GPU=1 or 0 in the environment overrides it.
+    enum class Renderer : std::uint8_t { Cpu, Gpu };
+    [[nodiscard]] static Result<std::unique_ptr<UiWindow>> create(const WindowOptions &options, Theme theme,
+                                                                  Renderer renderer = Renderer::Cpu);
     ~UiWindow();
     UiWindow(const UiWindow &) = delete;
     UiWindow &operator=(const UiWindow &) = delete;
@@ -50,6 +58,8 @@ public:
     bool frame();
     // Frames painted so far (idle behaviour is testable).
     [[nodiscard]] std::size_t framesPainted() const noexcept { return m_frames; }
+    // Whether the GPU paints this window.
+    [[nodiscard]] bool usesGpu() const noexcept { return m_gpu != nullptr; }
 
     // ---- Frameless windows (WindowOptions::frameless) ----
     // An application title bar calls beginMove() from a left press on its
@@ -70,6 +80,11 @@ private:
     UiWindow(std::unique_ptr<Window> window, Theme theme);
     void resize(Vec2i pixels);
     void updateCursor();
+    void startGpu();
+
+    std::unique_ptr<GlContext> m_context; // GPU painting, when used
+    std::unique_ptr<GlFunctions> m_glFunctions;
+    std::unique_ptr<GlPaintBackend> m_gpu;
 
     std::unique_ptr<Window> m_window;
     Surface m_surface;

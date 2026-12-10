@@ -20,6 +20,7 @@ cfw_add_module(cfw-app
     SOURCES
         src/Desktop.cpp
         src/GlobalShortcuts.cpp
+        src/GlPaintBackend.cpp
         src/GlUiWindow.cpp
         src/UiWindow.cpp
         ${CFW_APP_ACCESSIBILITY}
@@ -38,6 +39,7 @@ endif()
 if(CFW_BUILD_TESTS)
     cfw_add_test(cfw-app UiWindowTest)
     cfw_add_test(cfw-app GlUiWindowTest)
+    cfw_add_test(cfw-app GlPaintBackendTest)
     cfw_add_test(cfw-app DesktopTest)
     if(UNIX AND NOT APPLE)
         cfw_add_test(cfw-app DBusTest)

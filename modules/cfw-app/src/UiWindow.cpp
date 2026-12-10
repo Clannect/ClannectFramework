@@ -10,17 +10,49 @@
 #include <cstring>
 
 #include "cfw/gfx/Painter.h"
+#include "cfw/app/GlPaintBackend.h"
 #include "cfw/gfx/RasterPaintBackend.h"
+#include "cfw/platform/GlContext.h"
 #include "cfw/ui/Controls.h"
 
 namespace cfw {
 
-Result<std::unique_ptr<UiWindow>> UiWindow::create(const WindowOptions &options, Theme theme) {
+Result<std::unique_ptr<UiWindow>> UiWindow::create(const WindowOptions &options, Theme theme, Renderer renderer) {
     auto window = Window::create(options);
     if (!window) {
         return window.error();
     }
-    return std::unique_ptr<UiWindow>(new UiWindow(std::move(window).value(), std::move(theme)));
+    std::unique_ptr<UiWindow> ui(new UiWindow(std::move(window).value(), std::move(theme)));
+    if (const char *v = std::getenv("CFW_GPU"); v && *v) {
+        renderer = *v == '0' ? Renderer::Cpu : Renderer::Gpu;
+    }
+    if (renderer == Renderer::Gpu) {
+        ui->startGpu();
+    }
+    return ui;
+}
+
+void UiWindow::startGpu() {
+    GlOptions options;
+    options.vsync = false; // paced like the CPU path: frames come on damage
+    auto context = GlContext::create(*m_window, options);
+    if (!context) {
+        return;
+    }
+    auto functions = std::make_unique<GlFunctions>();
+    context.value()->makeCurrent();
+    if (!functions->load(*context.value())) {
+        return;
+    }
+    auto gpu = std::make_unique<GlPaintBackend>(*functions);
+    if (!gpu->valid()) {
+        return;
+    }
+    m_context = std::move(context).value();
+    m_glFunctions = std::move(functions);
+    m_gpu = std::move(gpu);
+    m_canvas = Image(); // the GPU keeps the pixels
+    m_fullRepaint = true;
 }
 
 UiWindow::UiWindow(std::unique_ptr<Window> window, Theme theme) : m_window(std::move(window)), m_surface(std::move(theme)) {
@@ -60,10 +92,18 @@ UiWindow::UiWindow(std::unique_ptr<Window> window, Theme theme) : m_window(std::
 
 UiWindow::~UiWindow() {
     m_connections.clear();
+    if (m_gpu) {
+        m_context->makeCurrent();
+        m_gpu.reset();
+    }
 }
 
 void UiWindow::resize(Vec2i pixels) {
     m_surface.setSize(m_window->logicalSize());
+    m_fullRepaint = true;
+    if (m_gpu) {
+        return; // sized at the next frame
+    }
     auto canvas = Image::create(std::uint32_t(std::max(1, pixels.x)), std::uint32_t(std::max(1, pixels.y)),
                                 AlphaMode::Premultiplied);
     if (canvas) {
@@ -180,7 +220,9 @@ bool UiWindow::frame() {
         const char *v = std::getenv("CFW_FULL_REPAINT");
         return v && *v && *v != '0';
     }();
-    const int cw = int(m_canvas.width()), ch = int(m_canvas.height());
+    const Vec2i pixelSize = m_window->pixelSize();
+    const int cw = m_gpu ? std::max(1, pixelSize.x) : int(m_canvas.width());
+    const int ch = m_gpu ? std::max(1, pixelSize.y) : int(m_canvas.height());
     std::vector<Window::PixelRect> rects;
     if (!m_fullRepaint && !forceFull) {
         for (const RectF &d : damage) {
@@ -195,6 +237,26 @@ bool UiWindow::frame() {
     }
     const bool full = m_fullRepaint || forceFull || rects.empty();
     m_fullRepaint = false;
+    if (m_gpu) {
+        m_context->makeCurrent();
+        const bool resized = m_gpu->size() != Vec2i{cw, ch};
+        m_gpu->resize({cw, ch});
+        if (full || resized) {
+            rects.assign(1, {0, 0, cw, ch});
+        }
+        for (const Window::PixelRect &r : rects) {
+            m_gpu->clear({r.x, r.y, r.width, r.height});
+            Painter painter(*m_gpu);
+            painter.clipRect({float(r.x), float(r.y), float(r.width), float(r.height)});
+            painter.scale(ratio, ratio);
+            m_surface.paint(painter, {float(r.x) / ratio, float(r.y) / ratio, float(r.width) / ratio,
+                                      float(r.height) / ratio});
+        }
+        m_gpu->present();
+        m_context->swapBuffers();
+        ++m_frames;
+        return true;
+    }
     if (full) {
         std::fill(m_canvas.pixels().begin(), m_canvas.pixels().end(), std::uint8_t(0));
         RasterPaintBackend backend(m_canvas);
