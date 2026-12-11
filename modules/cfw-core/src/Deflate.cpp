@@ -106,6 +106,21 @@ public:
         return true;
     }
 
+    // The reader's state, for a loop to keep in locals (see inflateBlock).
+    struct State {
+        const std::uint8_t *data;
+        std::size_t size;
+        std::size_t pos;
+        std::uint64_t bits;
+        unsigned count;
+    };
+    [[nodiscard]] State state() const noexcept { return {m_data, m_size, m_pos, m_bits, m_count}; }
+    void setState(const State &s) noexcept {
+        m_pos = s.pos;
+        m_bits = s.bits;
+        m_count = s.count;
+    }
+
 private:
     const std::uint8_t *m_data;
     std::size_t m_size;
@@ -268,6 +283,11 @@ public:
         m_size += length;
     }
     [[nodiscard]] std::size_t size() const noexcept { return m_size; }
+    // The buffer, for a loop to write through a local pointer (see
+    // inflateBlock); setSize() then records how much it wrote.
+    [[nodiscard]] std::byte *buffer() noexcept { return m_data.data(); }
+    [[nodiscard]] std::size_t capacity() const noexcept { return m_data.size(); }
+    void setSize(std::size_t size) noexcept { m_size = size; }
     [[nodiscard]] std::vector<std::byte> take() {
         m_data.resize(m_size);
         return std::move(m_data);
@@ -365,57 +385,212 @@ Result<void> readDynamicTables(BitReader &in, Huffman &literals, Huffman &distan
     return success();
 }
 
+// The fast tables of a block with what each symbol means folded into its
+// entry, so a length or distance takes one lookup, not three: bits 0-3 the
+// code length, 4-7 how many extra bits follow it, 8-9 the kind, 16-31 the
+// literal byte or the length or distance base. 0: a code longer than the
+// table (Huffman::decode() resolves it).
+struct ExpandedTables {
+    static constexpr std::uint32_t kLiteral = 0, kLength = 1, kEnd = 2, kInvalid = 3;
+    std::array<std::uint32_t, std::size_t{1} << Huffman::kFastBits> literals{};
+    std::array<std::uint32_t, std::size_t{1} << Huffman::kFastBits> distances{};
+
+    void build(const Huffman &literalCode, const Huffman &distanceCode) noexcept {
+        for (std::uint32_t i = 0; i < literals.size(); ++i) {
+            const std::uint16_t e = literalCode.fastEntry(i);
+            const std::uint32_t length = e & 15u;
+            const std::uint32_t sym = e >> 4u;
+            if (e == 0) {
+                literals[i] = 0;
+            } else if (sym < 256) {
+                literals[i] = sym << 16 | kLiteral << 8 | length;
+            } else if (sym == 256) {
+                literals[i] = kEnd << 8 | length;
+            } else if (sym - 257 < kLengthBase.size()) {
+                literals[i] = std::uint32_t{kLengthBase[sym - 257]} << 16 | kLength << 8 |
+                              std::uint32_t{kLengthExtra[sym - 257]} << 4 | length;
+            } else {
+                literals[i] = kInvalid << 8 | length;
+            }
+            const std::uint16_t d = distanceCode.fastEntry(i);
+            const std::uint32_t dsym = d >> 4u;
+            if (d == 0) {
+                distances[i] = 0;
+            } else if (dsym < kDistBase.size()) {
+                distances[i] = std::uint32_t{kDistBase[dsym]} << 16 | std::uint32_t{kDistExtra[dsym]} << 4 | (d & 15u);
+            } else {
+                distances[i] = kInvalid << 8 | (d & 15u);
+            }
+        }
+    }
+};
+
 Result<void> inflateBlock(BitReader &in, Output &out, const Huffman &literals, const Huffman &distances) {
+    // Building the expanded tables pays only with some input to decode.
+    ExpandedTables tables;
+    const BitReader::State start = in.state();
+    const bool expanded = start.size > start.pos && start.size - start.pos >= 256;
+    if (expanded) {
+        tables.build(literals, distances);
+    }
     for (;;) {
         // The fast loop: while the input has 16 bytes left and the output
-        // room for a whole match (and copyBack's 8-byte overrun), one refill
+        // room for a whole match and 32 more (a copy's overrun), one refill
         // a symbol covers its code (at most 11 bits here), length bits (5),
         // a distance code (11, or decode() refills) and its bits (13): no
-        // overrun or limit checks.
-        while (in.hasBytes(16) && out.room() >= 258 + 16) {
-            in.refill();
-            const std::uint16_t entry = literals.fastEntry(in.peek(Huffman::kFastBits));
-            if (entry == 0) {
-                break; // a long code: the careful path below
+        // overrun or limit checks. The reader's and the output's state stay
+        // in locals: written through a byte pointer, members would be
+        // reloaded after every byte.
+        if constexpr (std::endian::native == std::endian::little) {
+            constexpr std::size_t kSlack = 258 + 32;
+            BitReader::State s = in.state();
+            std::byte *const base = out.buffer();
+            std::size_t size = out.size();
+            const std::size_t last = out.capacity() >= kSlack ? out.capacity() - kSlack : 0;
+            const auto sync = [&] {
+                in.setState(s);
+                out.setSize(size);
+            };
+            constexpr std::uint64_t kFastMask = (std::uint64_t{1} << Huffman::kFastBits) - 1u;
+            const std::size_t inLast = s.size >= 16 ? s.size - 16 : 0;
+            const bool room = expanded && s.size >= 16 && out.capacity() >= kSlack;
+            while (room && s.pos <= inLast && size <= last) {
+                std::uint64_t word;
+                std::memcpy(&word, s.data + s.pos, 8);
+                s.bits |= word << s.count;
+                s.pos += (63 - s.count) >> 3;
+                s.count |= 56;
+                const std::uint32_t entry = tables.literals[s.bits & kFastMask];
+                if (entry == 0) {
+                    break; // a long code: the careful path below
+                }
+                const std::uint32_t kind = (entry >> 8) & 3u;
+                if (kind == ExpandedTables::kLiteral) {
+                    s.bits >>= entry & 15u;
+                    s.count -= entry & 15u;
+                    base[size++] = static_cast<std::byte>(entry >> 16);
+                    // The refill left at least 45 bits: a second literal is
+                    // taken without one.
+                    const std::uint32_t next = tables.literals[s.bits & kFastMask];
+                    if (next != 0 && ((next >> 8) & 3u) == ExpandedTables::kLiteral) {
+                        s.bits >>= next & 15u;
+                        s.count -= next & 15u;
+                        base[size++] = static_cast<std::byte>(next >> 16);
+                    }
+                    continue;
+                }
+                if (kind == ExpandedTables::kEnd) {
+                    s.bits >>= entry & 15u;
+                    s.count -= entry & 15u;
+                    sync();
+                    return success();
+                }
+                if (kind == ExpandedTables::kInvalid) {
+                    sync();
+                    return corrupt("invalid length symbol");
+                }
+                // A length: its code and extra bits in one step.
+                const unsigned codeBits = entry & 15u;
+                const unsigned lengthBits = (entry >> 4) & 15u;
+                const std::size_t length = (entry >> 16) + ((s.bits >> codeBits) & ((std::uint64_t{1} << lengthBits) - 1u));
+                s.bits >>= codeBits + lengthBits;
+                s.count -= codeBits + lengthBits;
+                std::size_t distance = 0;
+                if (const std::uint32_t d = tables.distances[s.bits & kFastMask]; d != 0) {
+                    if (((d >> 8) & 3u) == ExpandedTables::kInvalid) {
+                        sync();
+                        return corrupt("invalid distance symbol");
+                    }
+                    const unsigned distanceCodeBits = d & 15u;
+                    const unsigned distanceBits = (d >> 4) & 15u;
+                    distance = (d >> 16) + ((s.bits >> distanceCodeBits) & ((std::uint64_t{1} << distanceBits) - 1u));
+                    s.bits >>= distanceCodeBits + distanceBits;
+                    s.count -= distanceCodeBits + distanceBits;
+                } else {
+                    // A long distance code: the careful way.
+                    sync();
+                    const int distanceSym = distances.decode(in);
+                    if (in.overrun()) {
+                        return corrupt("truncated stream");
+                    }
+                    if (distanceSym < 0 || static_cast<std::size_t>(distanceSym) >= kDistBase.size()) {
+                        return corrupt("invalid distance symbol");
+                    }
+                    const auto dcode = static_cast<std::size_t>(distanceSym);
+                    distance = kDistBase[dcode] + in.bits(kDistExtra[dcode]);
+                    if (in.overrun()) {
+                        return corrupt("truncated stream");
+                    }
+                    s = in.state();
+                }
+                if (distance > size) {
+                    sync();
+                    return corrupt("distance too far back");
+                }
+                std::byte *to = base + size;
+                const std::byte *from = to - distance;
+                if (distance >= 32) {
+                    // 32 bytes at a time, the first 32 without a loop (most
+                    // matches are shorter): each chunk's source is already
+                    // written, and the last may run past the match, into the
+                    // slack.
+                    std::memcpy(to, from, 32);
+                    for (std::size_t i = 32; i < length; i += 32) {
+                        std::memcpy(to + i, from + i, 32);
+                    }
+                } else if (distance >= 16) {
+                    for (std::size_t i = 0; i < length; i += 16) {
+                        std::memcpy(to + i, from + i, 16);
+                    }
+                } else if (distance >= 8) {
+                    for (std::size_t i = 0; i < length; i += 8) {
+                        std::memcpy(to + i, from + i, 8);
+                    }
+                } else if (distance == 1) {
+                    std::memset(to, std::to_integer<int>(from[0]), length);
+                } else {
+                    for (std::size_t i = 0; i < length; ++i) {
+                        to[i] = from[i];
+                    }
+                }
+                size += length;
             }
-            in.drop(entry & 15u);
-            const unsigned sym = entry >> 4;
-            if (sym < 256) {
-                out.put(static_cast<std::uint8_t>(sym));
-                continue;
-            }
-            if (sym == 256) {
-                return success();
-            }
-            const std::size_t lengthCode = sym - 257;
-            if (lengthCode >= kLengthBase.size()) {
-                return corrupt("invalid length symbol");
-            }
-            const unsigned lengthBits = kLengthExtra[lengthCode];
-            const std::size_t length = kLengthBase[lengthCode] + in.peek(lengthBits);
-            in.drop(lengthBits);
-            int distanceSym;
-            if (const std::uint16_t d = distances.fastEntry(in.peek(Huffman::kFastBits)); d != 0) {
-                in.drop(d & 15u);
-                distanceSym = d >> 4;
-            } else {
-                distanceSym = distances.decode(in);
+            sync();
+        } else {
+            while (in.hasBytes(16) && out.room() >= 258 + 16) {
+                in.refill();
+                const std::uint16_t entry = literals.fastEntry(in.peek(Huffman::kFastBits));
+                if (entry == 0) {
+                    break; // a long code: the careful path below
+                }
+                in.drop(entry & 15u);
+                const unsigned sym = entry >> 4;
+                if (sym < 256) {
+                    out.put(static_cast<std::uint8_t>(sym));
+                    continue;
+                }
+                if (sym == 256) {
+                    return success();
+                }
+                const std::size_t lengthCode = sym - 257;
+                if (lengthCode >= kLengthBase.size()) {
+                    return corrupt("invalid length symbol");
+                }
+                const std::size_t length = kLengthBase[lengthCode] + in.bits(kLengthExtra[lengthCode]);
+                const int distanceSym = distances.decode(in);
+                if (distanceSym < 0 || static_cast<std::size_t>(distanceSym) >= kDistBase.size()) {
+                    return corrupt("invalid distance symbol");
+                }
+                const auto dcode = static_cast<std::size_t>(distanceSym);
+                const std::size_t distance = kDistBase[dcode] + in.bits(kDistExtra[dcode]);
                 if (in.overrun()) {
                     return corrupt("truncated stream");
                 }
+                if (distance > out.size()) {
+                    return corrupt("distance too far back");
+                }
+                out.copyBack(distance, length);
             }
-            if (distanceSym < 0 || static_cast<std::size_t>(distanceSym) >= kDistBase.size()) {
-                return corrupt("invalid distance symbol");
-            }
-            const auto dcode = static_cast<std::size_t>(distanceSym);
-            const std::size_t distance = kDistBase[dcode] + in.bits(kDistExtra[dcode]);
-            if (in.overrun()) {
-                return corrupt("truncated stream");
-            }
-            if (distance > out.size()) {
-                return corrupt("distance too far back");
-            }
-            out.copyBack(distance, length);
         }
         const int sym = literals.decode(in);
         if (in.overrun()) {

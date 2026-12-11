@@ -83,31 +83,33 @@ about 5 threads; CFW does that on one. Lower is better.
 
 | Benchmark | CFW | Qt 6.11 |
 |---|---|---|
-| JSON parse / write, 5 MB | 21.6 / 17.4 ms | 34.0 / 51.9 ms |
-| UTF-8 → UTF-16 / back, 1 MB mixed | 0.46 / 0.35 ms | 0.44 / 0.32 ms |
-| SHA-256, 1 MB | 0.52 ms | 0.50 ms |
-| Base64 encode / decode, 1 MB | 0.35 / 0.64 ms | 0.48 / 8.8 ms |
-| zlib deflate (level 6) / inflate, 1 MB of text | 3.66 / 0.49 ms | 3.21 / 0.33 ms |
-| Signal to 3 slots, ×1000 | 6.0 µs | 49.4 µs |
-| PNG decode / encode, 1080p | 15.7 / 149 ms | 14.9 / 108 ms |
-| JPEG decode / encode, 1080p | 8.6 / 5.6 ms | 5.4 / 4.2 ms |
-| 1080p photo halved (Box) | 1.25 ms | 0.43 ms (5 threads) |
-| 10,000 rectangles / rounded rectangles | 36.7 / 92.4 ms | 33.7 / 118 ms |
-| 10,000 lines, width 2 | 67.6 ms | 115 ms |
-| 2,000 stars / curves | 26.3 / 31.7 ms | 48.7 / 45.1 ms |
-| Gradient 1440×900: vertical / diagonal / radial | 0.13 / 0.32 / 0.76 ms | 0.13 / 0.35 / 0.87 ms |
-| 1080p image drawn at 720p / 512² rotated | 0.38 / 0.35 ms | 1.01 / 0.42 ms |
-| 2,000 labels laid out / drawn | 9.7 / 8.3 ms | 19.6 / 11.1 ms |
-| 20 paragraphs wrapped / drawn | 1.62 / 1.88 ms | 1.83 / 2.48 ms |
+| JSON parse / write, 5 MB | 21.4 / 18.3 ms | 35.1 / 54.9 ms |
+| UTF-8 → UTF-16 / back, 1 MB mixed | 0.51 / 0.38 ms | 0.43 / 0.31 ms |
+| UTF-8 → UTF-16 / back, 1 MB ASCII | 0.12 / 0.07 ms | 0.07 / 0.05 ms |
+| SHA-256, 1 MB | 0.56 ms | 0.52 ms |
+| Base64 encode / decode, 1 MB | 0.37 / 0.69 ms | 0.52 / 9.2 ms |
+| zlib deflate (level 6) / inflate, 1 MB of text | 3.77 / 0.41 ms | 3.28 / 0.33 ms |
+| Signal to 3 slots, ×1000 | 6.3 µs | 55.8 µs |
+| PNG decode / encode, 1080p | 14.8 / 112 ms | 15.5 / 113 ms |
+| JPEG decode / encode, 1080p | 4.6 / 3.9 ms | 5.8 / 4.2 ms |
+| 1080p photo halved (Box) | 1.31 ms | 0.40 ms (5 threads) |
+| 10,000 rectangles / rounded rectangles | 40.7 / 99.4 ms | 36.3 / 123 ms |
+| 10,000 lines, width 2 | 69.4 ms | 123 ms |
+| 2,000 stars / curves | 27.9 / 33.4 ms | 51.5 / 46.8 ms |
+| Gradient 1440×900: vertical / diagonal / radial | 0.13 / 0.32 / 0.81 ms | 0.15 / 0.34 / 0.91 ms |
+| 1080p image drawn at 720p / 512² rotated | 0.39 / 0.35 ms | 1.75 / 0.58 ms |
+| 2,000 labels laid out / drawn | 9.9 / 8.6 ms | 20.7 / 11.9 ms |
+| 20 paragraphs wrapped / drawn | 1.69 / 1.89 ms | 1.91 / 2.54 ms |
 
-Over all 29 benchmarks, CFW is 1.33× faster by wall time and 1.42× by CPU time (geometric means), and wins
-18.
+Over all 31 benchmarks, CFW is 1.36× faster by wall time and 1.43× by CPU time (geometric means), and wins
+22. The codecs, UTF conversion and Adler-32 use AVX2 where the CPU has it (checked once at run time, with a
+plain C++ path otherwise); the AVX2 code is CFW's own, written with compiler intrinsics.
 
 Still slower than Qt (wall time):
-- JPEG decoding by 1.6×, zlib inflate by 1.5×, PNG and JPEG encoding by 1.3–1.4×, and zlib deflate by
-  1.15×. Qt uses libjpeg-turbo (SIMD) and zlib-ng (SIMD); CFW's codecs are plain C++.
+- zlib inflate by 1.2× and deflate by 1.15× (Qt uses zlib-ng).
+- UTF-8 ↔ UTF-16 by 1.2× on mixed text and 1.4–1.8× on pure ASCII.
 - Halving an image by 2.9×, because Qt uses 5 threads; by CPU time CFW is 1.8× faster.
-- UTF-8 ↔ UTF-16, PNG decoding, SHA-256 and 10,000 small rectangles, by 3–10%.
+- SHA-256 and 10,000 small rectangles, by 7–12%.
 
 ### Networking (`cfw-bench-net`)
 

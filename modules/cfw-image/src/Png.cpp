@@ -11,6 +11,14 @@
 #include "cfw/core/Checksum.h"
 #include "cfw/core/Deflate.h"
 
+#include "Simd.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CFW_PNG_INLINE [[gnu::always_inline]] inline
+#else
+#define CFW_PNG_INLINE inline
+#endif
+
 namespace cfw {
 
 namespace {
@@ -86,24 +94,92 @@ PassSize passSize(const Header &h, int pass) noexcept {
     return {w, hh};
 }
 
-std::uint8_t paeth(int a, int b, int c) noexcept {
-    const int p = a + b - c;
-    const int pa = std::abs(p - a);
-    const int pb = std::abs(p - b);
-    const int pc = std::abs(p - c);
-    if (pa <= pb && pa <= pc) {
-        return static_cast<std::uint8_t>(a);
-    }
-    return static_cast<std::uint8_t>(pb <= pc ? b : c);
-}
-
-// paeth() without branches (the same choice: a, then b, then c on ties).
-inline unsigned paethFast(unsigned a, unsigned b, unsigned c) noexcept {
+// The Paeth predictor without branches: of a (left), b (up) and c
+// (up-left), the one nearest a + b - c, preferring a, then b, on ties.
+CFW_PNG_INLINE unsigned paethFast(unsigned a, unsigned b, unsigned c) noexcept {
     const int pa = std::abs(static_cast<int>(b) - static_cast<int>(c));     // |p - a|
     const int pb = std::abs(static_cast<int>(a) - static_cast<int>(c));     // |p - b|
     const int pc = std::abs(static_cast<int>(a + b) - static_cast<int>(2 * c)); // |p - c|
     const unsigned bc = pb <= pc ? b : c;
     return pa <= pb && pa <= pc ? a : bc;
+}
+
+// Filters one row with `Type` into `out` and returns its cost, the sum of
+// the bytes read as signed magnitudes (libpng's heuristic). `prev` is the
+// row above (zeros for the first); `c` the bytes per pixel. Branch-free
+// after the first pixel, so the compiler can vectorise each loop.
+template <unsigned Type>
+CFW_PNG_INLINE std::uint64_t filterRowAs(const std::uint8_t *cur, const std::uint8_t *prev, std::size_t n, std::size_t c,
+                          std::uint8_t *out) noexcept {
+    const auto predict = [](unsigned a, unsigned b, unsigned upLeft) -> unsigned {
+        if constexpr (Type == 1) {
+            return a;
+        } else if constexpr (Type == 2) {
+            return b;
+        } else if constexpr (Type == 3) {
+            return (a + b) >> 1;
+        } else if constexpr (Type == 4) {
+            return paethFast(a, b, upLeft);
+        } else {
+            (void)a;
+            (void)b;
+            (void)upLeft;
+            return 0;
+        }
+    };
+    const auto magnitude = [](std::uint8_t v) -> std::uint32_t {
+        const auto s = static_cast<std::int8_t>(v);
+        return static_cast<std::uint32_t>(s < 0 ? -s : s);
+    };
+    std::uint64_t cost = 0;
+    const std::size_t first = std::min(c, n);
+    for (std::size_t i = 0; i < first; ++i) {
+        out[i] = static_cast<std::uint8_t>(cur[i] - predict(0, prev[i], 0));
+        cost += magnitude(out[i]);
+    }
+    // In blocks of 2^20 bytes, so each block's sum (at most 128 a byte)
+    // fits 32 bits.
+    for (std::size_t start = first; start < n;) {
+        const std::size_t end = std::min(n, start + (std::size_t{1} << 20));
+        std::uint32_t part = 0;
+        for (std::size_t i = start; i < end; ++i) {
+            const auto v = static_cast<std::uint8_t>(cur[i] - predict(cur[i - c], prev[i], prev[i - c]));
+            out[i] = v;
+            part += magnitude(v);
+        }
+        cost += part;
+        start = end;
+    }
+    return cost;
+}
+
+CFW_PNG_INLINE std::uint64_t filterRowAny(unsigned type, const std::uint8_t *cur, const std::uint8_t *prev, std::size_t n,
+                                          std::size_t c, std::uint8_t *out) noexcept {
+    switch (type) {
+    case 1: return filterRowAs<1>(cur, prev, n, c, out);
+    case 2: return filterRowAs<2>(cur, prev, n, c, out);
+    case 3: return filterRowAs<3>(cur, prev, n, c, out);
+    case 4: return filterRowAs<4>(cur, prev, n, c, out);
+    default: return filterRowAs<0>(cur, prev, n, c, out);
+    }
+}
+
+#ifdef CFW_IMAGE_X86
+// The same loops compiled for AVX2 (32 bytes a step instead of 16).
+CFW_IMAGE_AVX2 std::uint64_t filterRowAvx2(unsigned type, const std::uint8_t *cur, const std::uint8_t *prev, std::size_t n,
+                                           std::size_t c, std::uint8_t *out) noexcept {
+    return filterRowAny(type, cur, prev, n, c, out);
+}
+#endif
+
+std::uint64_t filterRow(unsigned type, const std::uint8_t *cur, const std::uint8_t *prev, std::size_t n, std::size_t c,
+                        std::uint8_t *out) noexcept {
+#ifdef CFW_IMAGE_X86
+    if (imagesimd::hasAvx2()) {
+        return filterRowAvx2(type, cur, prev, n, c, out);
+    }
+#endif
+    return filterRowAny(type, cur, prev, n, c, out);
 }
 
 // Average and Paeth for every byte after the first pixel of a row that has
@@ -464,10 +540,7 @@ Result<std::vector<std::byte>> encode(const Image &source, const PngEncodeOption
     std::vector<std::byte> filtered(std::size_t{height} * (rowBytes + 1));
     std::vector<std::uint8_t> previous(rowBytes, 0);
     std::vector<std::uint8_t> current(rowBytes);
-    std::array<std::vector<std::uint8_t>, 5> candidates;
-    for (auto &c : candidates) {
-        c.resize(rowBytes);
-    }
+    std::vector<std::uint8_t> scratch(rowBytes);
     const bool adaptive = options.compressionLevel > 0;
     for (std::uint32_t y = 0; y < height; ++y) {
         const Span<const std::uint8_t> src = image->row(y);
@@ -478,39 +551,24 @@ Result<std::vector<std::byte>> encode(const Image &source, const PngEncodeOption
         } else {
             std::memcpy(current.data(), src.data(), rowBytes);
         }
+        // The filter with the least sum of absolute (signed) bytes, the
+        // first on ties, as libpng chooses. Costs are worked out without
+        // keeping the rows; the winner is filtered again into place.
         std::size_t best = 0;
         if (adaptive) {
             std::uint64_t bestCost = UINT64_MAX;
-            for (std::size_t type = 0; type < 5; ++type) {
-                std::uint8_t *out = candidates[type].data();
-                std::uint64_t cost = 0;
-                for (std::size_t i = 0; i < rowBytes; ++i) {
-                    const int left = i >= channels ? current[i - channels] : 0;
-                    const int up = y > 0 ? previous[i] : 0;
-                    const int upLeft = (i >= channels && y > 0) ? previous[i - channels] : 0;
-                    int predictor = 0;
-                    switch (type) {
-                    case 1: predictor = left; break;
-                    case 2: predictor = up; break;
-                    case 3: predictor = (left + up) >> 1; break;
-                    case 4: predictor = paeth(left, up, upLeft); break;
-                    default: break;
-                    }
-                    const auto v = static_cast<std::uint8_t>(current[i] - predictor);
-                    out[i] = v;
-                    cost += static_cast<std::uint64_t>(v < 128 ? v : 256 - v);
-                }
+            for (unsigned type = 0; type < 5; ++type) {
+                const std::uint64_t cost = filterRow(type, current.data(), previous.data(), rowBytes, channels, scratch.data());
                 if (cost < bestCost) {
                     bestCost = cost;
                     best = type;
                 }
             }
-        } else {
-            std::memcpy(candidates[0].data(), current.data(), rowBytes);
         }
         std::byte *dst = filtered.data() + std::size_t{y} * (rowBytes + 1);
         dst[0] = static_cast<std::byte>(best);
-        std::memcpy(dst + 1, candidates[best].data(), rowBytes);
+        (void)filterRow(static_cast<unsigned>(best), current.data(), previous.data(), rowBytes, channels,
+                        reinterpret_cast<std::uint8_t *>(dst + 1));
         previous.swap(current);
     }
 

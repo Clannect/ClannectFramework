@@ -13,6 +13,7 @@
 #include <new>
 
 #include "JpegTables.h"
+#include "Simd.h"
 #include "cfw/image/Jpeg.h"
 
 namespace cfw {
@@ -193,6 +194,25 @@ constexpr std::array<std::uint8_t, 64> kZigzagPosition = zigzagPositions();
 // Forward DCT of an 8x8 block of level-shifted samples (rows `stride`
 // apart), then quantisation, rounded to nearest. Leaves the coefficient of
 // horizontal frequency u and vertical v at out[u * 8 + v].
+// Which of the 64 (as stored) are not zero, bit i for out[i].
+std::uint64_t nonzeroMask(const std::array<int, 64> &coef) {
+    std::array<std::uint8_t, 64> flags;
+    for (std::size_t i = 0; i < 64; ++i) {
+        flags[i] = coef[i] != 0 ? 1 : 0;
+    }
+    std::uint64_t stored = 0;
+    for (std::size_t g = 0; g < 8; ++g) {
+        // Eight flags (one per byte) to eight bits: the multiplication moves
+        // byte i's bit to bit 56 + i, with no two terms on one bit.
+        std::uint64_t eight = 0; // flag i in byte i (one load where bytes are little-endian)
+        for (std::size_t i = 0; i < 8; ++i) {
+            eight |= static_cast<std::uint64_t>(flags[g * 8 + i]) << (8 * i);
+        }
+        stored |= ((eight * 0x0102040810204080u) >> 56) << (g * 8);
+    }
+    return stored;
+}
+
 void fdctQuantize(const float *samples, std::size_t stride, const std::array<float, 64> &divisor,
                   std::array<int, 64> &out) {
     std::array<float, 64> block;
@@ -214,10 +234,97 @@ void fdctQuantize(const float *samples, std::size_t stride, const std::array<flo
     }
 }
 
+#ifdef CFW_IMAGE_X86
+// fdctQuantize with AVX2: each row of eight is one vector, so a pass is the
+// same float operations on eight lanes at once, in the same order and
+// without fused multiply-adds: the coefficients are identical. Also returns
+// nonzeroMask(out).
+CFW_IMAGE_AVX2 inline void aanPassAvx2(const __m256 *c, __m256 *d) {
+    const __m256 t0 = _mm256_add_ps(c[0], c[7]), t7 = _mm256_sub_ps(c[0], c[7]);
+    const __m256 t1 = _mm256_add_ps(c[1], c[6]), t6 = _mm256_sub_ps(c[1], c[6]);
+    const __m256 t2 = _mm256_add_ps(c[2], c[5]), t5 = _mm256_sub_ps(c[2], c[5]);
+    const __m256 t3 = _mm256_add_ps(c[3], c[4]), t4 = _mm256_sub_ps(c[3], c[4]);
+    const __m256 t10 = _mm256_add_ps(t0, t3), t13 = _mm256_sub_ps(t0, t3);
+    const __m256 t11 = _mm256_add_ps(t1, t2), t12 = _mm256_sub_ps(t1, t2);
+    d[0] = _mm256_add_ps(t10, t11);
+    d[4] = _mm256_sub_ps(t10, t11);
+    const __m256 z1 = _mm256_mul_ps(_mm256_add_ps(t12, t13), _mm256_set1_ps(0.707106781f));
+    d[2] = _mm256_add_ps(t13, z1);
+    d[6] = _mm256_sub_ps(t13, z1);
+    const __m256 o10 = _mm256_add_ps(t4, t5), o11 = _mm256_add_ps(t5, t6), o12 = _mm256_add_ps(t6, t7);
+    const __m256 z5 = _mm256_mul_ps(_mm256_sub_ps(o10, o12), _mm256_set1_ps(0.382683433f));
+    const __m256 z2 = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(0.541196100f), o10), z5);
+    const __m256 z4 = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(1.306562965f), o12), z5);
+    const __m256 z3 = _mm256_mul_ps(o11, _mm256_set1_ps(0.707106781f));
+    const __m256 z11 = _mm256_add_ps(t7, z3), z13 = _mm256_sub_ps(t7, z3);
+    d[5] = _mm256_add_ps(z13, z2);
+    d[3] = _mm256_sub_ps(z13, z2);
+    d[1] = _mm256_add_ps(z11, z4);
+    d[7] = _mm256_sub_ps(z11, z4);
+}
+
+CFW_IMAGE_AVX2 inline void transpose8x8(__m256 *r) {
+    const __m256 t0 = _mm256_unpacklo_ps(r[0], r[1]), t1 = _mm256_unpackhi_ps(r[0], r[1]);
+    const __m256 t2 = _mm256_unpacklo_ps(r[2], r[3]), t3 = _mm256_unpackhi_ps(r[2], r[3]);
+    const __m256 t4 = _mm256_unpacklo_ps(r[4], r[5]), t5 = _mm256_unpackhi_ps(r[4], r[5]);
+    const __m256 t6 = _mm256_unpacklo_ps(r[6], r[7]), t7 = _mm256_unpackhi_ps(r[6], r[7]);
+    const __m256 u0 = _mm256_shuffle_ps(t0, t2, 0x44), u1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+    const __m256 u2 = _mm256_shuffle_ps(t1, t3, 0x44), u3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+    const __m256 u4 = _mm256_shuffle_ps(t4, t6, 0x44), u5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+    const __m256 u6 = _mm256_shuffle_ps(t5, t7, 0x44), u7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+    r[0] = _mm256_permute2f128_ps(u0, u4, 0x20);
+    r[1] = _mm256_permute2f128_ps(u1, u5, 0x20);
+    r[2] = _mm256_permute2f128_ps(u2, u6, 0x20);
+    r[3] = _mm256_permute2f128_ps(u3, u7, 0x20);
+    r[4] = _mm256_permute2f128_ps(u0, u4, 0x31);
+    r[5] = _mm256_permute2f128_ps(u1, u5, 0x31);
+    r[6] = _mm256_permute2f128_ps(u2, u6, 0x31);
+    r[7] = _mm256_permute2f128_ps(u3, u7, 0x31);
+}
+
+CFW_IMAGE_AVX2 std::uint64_t fdctQuantizeAvx2(const float *samples, std::size_t stride, const std::array<float, 64> &divisor,
+                                              std::array<int, 64> &out) {
+    __m256 rows[8];
+    for (std::size_t r = 0; r < 8; ++r) {
+        rows[r] = _mm256_loadu_ps(samples + r * stride);
+    }
+    __m256 d[8];
+    aanPassAvx2(rows, d); // down each column: d[v] lane x
+    transpose8x8(d);      // d[x] lane v
+    aanPassAvx2(d, rows); // along each row: rows[u] lane v
+    std::uint64_t mask = 0;
+    for (std::size_t u = 0; u < 8; ++u) {
+        const __m256 limit = u == 0 ? _mm256_setr_ps(2047, 1023, 1023, 1023, 1023, 1023, 1023, 1023) : _mm256_set1_ps(1023);
+        const __m256 scaled = _mm256_mul_ps(rows[u], _mm256_loadu_ps(divisor.data() + u * 8));
+        const __m256 v = _mm256_min_ps(_mm256_max_ps(scaled, _mm256_sub_ps(_mm256_setzero_ps(), limit)), limit);
+        const __m256i q = _mm256_sub_epi32(_mm256_cvttps_epi32(_mm256_add_ps(v, _mm256_set1_ps(16384.5f))),
+                                           _mm256_set1_epi32(16384));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(out.data() + u * 8), q);
+        const __m256i zero = _mm256_cmpeq_epi32(q, _mm256_setzero_si256());
+        const auto set = static_cast<std::uint64_t>(~_mm256_movemask_ps(_mm256_castsi256_ps(zero)) & 0xFF);
+        mask |= set << (u * 8);
+    }
+    return mask;
+}
+#endif
+
+// The quantised coefficients of a block and which of them are not zero.
+std::uint64_t transformBlock(const float *samples, std::size_t stride, const std::array<float, 64> &divisor,
+                             std::array<int, 64> &out) {
+#ifdef CFW_IMAGE_X86
+    if (imagesimd::hasAvx2()) {
+        return fdctQuantizeAvx2(samples, stride, divisor, out);
+    }
+#endif
+    fdctQuantize(samples, stride, divisor, out);
+    return nonzeroMask(out);
+}
+
 unsigned bitLength(unsigned v) noexcept { return static_cast<unsigned>(std::bit_width(v)); }
 
-void encodeBlock(BitWriter &w, const std::array<int, 64> &coef, int &predictor, const HuffmanCode &dc,
-                 const HuffmanCode &ac) {
+// `stored`: which of `coef` are not zero (nonzeroMask).
+void encodeBlock(BitWriter &w, const std::array<int, 64> &coef, std::uint64_t stored, int &predictor,
+                 const HuffmanCode &dc, const HuffmanCode &ac) {
     w.reserveBlock();
     // Each code and the bits after it in one put (at most 16 + 11 bits).
     const auto extra = [](int v, unsigned size) {
@@ -227,22 +334,7 @@ void encodeBlock(BitWriter &w, const std::array<int, 64> &coef, int &predictor, 
     predictor = coef[0];
     const unsigned dcSize = bitLength(static_cast<unsigned>(std::abs(diff)));
     w.put(static_cast<std::uint32_t>(dc.code[dcSize]) << dcSize | extra(diff, dcSize), dc.size[dcSize] + dcSize);
-    // Which coefficients are not zero (most are): as stored, then by zigzag
-    // position.
-    std::array<std::uint8_t, 64> flags;
-    for (std::size_t i = 0; i < 64; ++i) {
-        flags[i] = coef[i] != 0 ? 1 : 0;
-    }
-    std::uint64_t stored = 0;
-    for (std::size_t g = 0; g < 8; ++g) {
-        // Eight flags (one per byte) to eight bits: the multiplication moves
-        // byte i's bit to bit 56 + i, with no two terms on one bit.
-        std::uint64_t eight = 0; // flag i in byte i (one load where bytes are little-endian)
-        for (std::size_t i = 0; i < 8; ++i) {
-            eight |= static_cast<std::uint64_t>(flags[g * 8 + i]) << (8 * i);
-        }
-        stored |= ((eight * 0x0102040810204080u) >> 56) << (g * 8);
-    }
+    // The AC coefficients that are not zero (most are zero), by zigzag position.
     stored &= ~std::uint64_t{1}; // the DC coefficient is coded above
     std::uint64_t nonzero = 0;
     for (; stored != 0; stored &= stored - 1) {
@@ -458,14 +550,14 @@ Result<std::vector<std::byte>> encode(const Image &source, const JpegEncodeOptio
         for (std::size_t mx = 0; mx < paddedW; mx += mcu) {
             for (std::size_t by = 0; by < mcu; by += 8) {
                 for (std::size_t bx = 0; bx < mcu; bx += 8) {
-                    fdctQuantize(planes[0].data() + by * paddedW + mx + bx, paddedW, lumDivisors, coef);
-                    encodeBlock(w, coef, predictors[0], dcLum, acLum);
+                    const std::uint64_t stored = transformBlock(planes[0].data() + by * paddedW + mx + bx, paddedW, lumDivisors, coef);
+                    encodeBlock(w, coef, stored, predictors[0], dcLum, acLum);
                 }
             }
             const std::size_t cx = options.subsampleChroma ? mx / 2 : mx;
             for (std::size_t c = 1; c < 3; ++c) {
-                fdctQuantize(planes[c].data() + cx, chromaW, chromDivisors, coef);
-                encodeBlock(w, coef, predictors[c], dcChrom, acChrom);
+                const std::uint64_t stored = transformBlock(planes[c].data() + cx, chromaW, chromDivisors, coef);
+                encodeBlock(w, coef, stored, predictors[c], dcChrom, acChrom);
             }
         }
     }

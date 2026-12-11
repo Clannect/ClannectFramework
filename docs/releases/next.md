@@ -208,6 +208,21 @@ Clannect Capture, and all of it is general-purpose. Before 1.0, the API may chan
   25 ms; Qt 14.9 ms). JPEG converts colour in integers, refills its bit buffer 8 bytes at a time when it
   can, and upsamples in loops the compiler vectorises: 1080p in 8.6 ms (was 10.1 ms; Qt 5.4 ms).
 
+- **The codecs, UTF conversion and Adler-32 use AVX2 when the CPU has it.** The check runs once; without
+  AVX2 the plain C++ paths run, and both give the same bytes. The code is CFW's own, written with compiler
+  intrinsics.
+  - JPEG decoding runs the integer IDCT with 16-bit multiply-adds and converts colour 16 pixels at a time:
+    1080p in 4.6 ms (was 8.6 ms; Qt 5.8 ms). Output is identical, checked over 3 million random blocks and
+    every YCbCr value.
+  - JPEG encoding runs the forward DCT and quantisation 8 lanes wide: 1080p in 3.9 ms (was 5.6 ms; Qt
+    4.2 ms). The files are byte-identical to before.
+  - PNG encoding chooses each row's filter with branch-free loops: 1080p in 112 ms (was 149 ms; Qt
+    113 ms). The files are byte-identical to before.
+  - Inflate expands its Huffman tables so a length or distance with its extra bits takes one lookup, and
+    copies matches 32 bytes at a time; Adler-32 runs 32 bytes a step. 1 MB of zlib text inflates in
+    0.41 ms (was 0.49 ms; Qt 0.33 ms). Damaged streams are rejected exactly as before.
+  - UTF-8 ↔ UTF-16 converts leading ASCII 32 bytes at a time: 1 MB of ASCII in 0.12 / 0.07 ms.
+
 ## Fixed
 
 - **A crash when an animating control was removed.** A `ToggleSwitch` (or `SegmentedControl`, busy bar or
