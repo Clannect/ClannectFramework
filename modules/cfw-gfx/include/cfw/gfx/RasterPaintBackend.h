@@ -86,6 +86,8 @@ private:
     mutable std::array<int, 3> m_columnKey{}; // the image's x0, x1 and smoothing
     std::vector<std::uint8_t> m_pixels;   // one row of source pixels
     std::array<std::uint8_t, 1024 * 4> m_gradient{};
+    std::vector<GradientStop> m_gradientStops; // what m_gradient was built from
+    bool m_gradientBuilt = false;
 };
 
 } // namespace cfw

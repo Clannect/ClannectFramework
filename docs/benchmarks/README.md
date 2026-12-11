@@ -57,6 +57,22 @@ It also confirmed that **Qt re-writes CFW's 5 MB output byte for byte.**
 | `Quat::fromEulerDegrees` | 116 ns | | | slow; see below |
 | `Transform2D::map` (perspective) | 3.1 ns | | | |
 
+### Painting and text against Qt 6.11 (2026-12-11, Linux)
+
+Same i5-12450H, Fedora, GCC 16 `-O3`, `cfw-bench --repeat 5`. Qt 6.11.2's figures are QPainter's raster engine
+through PySide6 (offscreen), doing the same work: the same 5 MB scene, shapes, labels, font and gradient. Python
+adds a little to each Qt figure. Lower is better.
+
+| Benchmark | CFW | Qt 6.11 | CFW / Qt |
+|---|---|---|---|
+| Scene load, 5 MB JSON | 8.4 ms | 15.7 ms | 0.53× |
+| Scene save, 5 MB JSON | 7.0 ms | 14.5 ms | 0.48× |
+| 10,000 rounded rectangles, 1440p | 102 ms | 138 ms | 0.74× |
+| UI-like frame, 800×600 | 1.27 ms | 2.5–4.0 ms | ≤ 0.51× |
+| Full-window gradient, 1440×900 | 0.11 ms | 0.13–0.15 ms | 0.84× |
+| 2,000 labels drawn (prepared) | 8.8 ms | 12.0 ms | 0.73× |
+| 2,000 labels shaped | 6.6 ms | 13.1 ms | 0.50× |
+
 ### Networking (`cfw-bench-net`)
 
 200 WebSocket clients and one server on a single event loop and thread, over loopback. Each client sends 500

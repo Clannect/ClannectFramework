@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <vector>
 
@@ -375,6 +376,96 @@ void imageColumns() {
           "a second image over the same pixels is sampled from its own columns");
 }
 
+// Glyph masks blended four pixels at a time (SIMD where there is one): every
+// coverage value, over random premultiplied pixels, byte for byte the
+// scalar source-over, for an opaque and a translucent colour, with row
+// lengths that leave a tail.
+void maskBlendExact() {
+    const auto mul = [](int x, int y) {
+        const int t = x * y + 128;
+        return (t + (t >> 8)) >> 8;
+    };
+    std::uint32_t seed = 12345;
+    const auto next = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<int>(seed >> 24);
+    };
+    bool exact = true;
+    for (const Color colour : {rgba(200, 10, 30, 255), rgba(40, 180, 90, 130)}) {
+        // The colour as the backend premultiplies it: over nothing, fully.
+        Image one = canvas(1, 1);
+        RasterPaintBackend oneBackend(one);
+        const std::uint8_t full = 255;
+        const PaintBackend::MaskBlit dot{&full, 1, Recti{0, 0, 1, 1}};
+        oneBackend.fillMasks(Span<const PaintBackend::MaskBlit>(&dot, 1), colour, Transform2D{}, CompositeState{});
+        const Pixel src = at(one, 0, 0);
+        constexpr int kW = 259, kH = 6;
+        Image target = canvas(kW, kH);
+        std::vector<Pixel> before(kW * kH);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const int a = next();
+                Pixel p{next() * a / 255, next() * a / 255, next() * a / 255, a};
+                std::uint8_t *d = target.row(static_cast<std::uint32_t>(y)).data() + x * 4;
+                for (std::size_t k = 0; k < 4; ++k) {
+                    d[k] = static_cast<std::uint8_t>(p[k]);
+                }
+                before[static_cast<std::size_t>(y * kW + x)] = p;
+            }
+        }
+        // Row 0: every coverage value; then runs of empty and full groups of
+        // four, and random coverage.
+        std::vector<std::uint8_t> mask(kW * kH);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const int v = y == 0 ? x % 256 : y == 1 ? ((x / 4) % 2 ? 255 : 0) : y == 2 ? ((x / 4) % 3 == 0 ? 0 : next()) : next();
+                mask[static_cast<std::size_t>(y * kW + x)] = static_cast<std::uint8_t>(v);
+            }
+        }
+        RasterPaintBackend backend(target);
+        const PaintBackend::MaskBlit blit{mask.data(), kW, Recti{0, 0, kW, kH}};
+        backend.fillMasks(Span<const PaintBackend::MaskBlit>(&blit, 1), colour, Transform2D{}, CompositeState{});
+        for (int y = 0; y < kH && exact; ++y) {
+            for (int x = 0; x < kW && exact; ++x) {
+                const int c = mask[static_cast<std::size_t>(y * kW + x)];
+                const Pixel &d = before[static_cast<std::size_t>(y * kW + x)];
+                Pixel want = d;
+                if (c != 0) {
+                    const int a = mul(src[3], c);
+                    for (std::size_t k = 0; k < 4; ++k) {
+                        want[k] = mul(src[k], c) + (a == 255 ? 0 : mul(d[k], 255 - a));
+                        if (a == 255) {
+                            want[k] = mul(src[k], c);
+                        }
+                    }
+                }
+                if (!near(at(target, x, y), want)) {
+                    exact = false;
+                    std::printf("  mask blend: (%d, %d) coverage %d: %d %d %d %d, not %d %d %d %d\n", x, y, c, at(target, x, y)[0],
+                                at(target, x, y)[1], at(target, x, y)[2], at(target, x, y)[3], want[0], want[1], want[2], want[3]);
+                }
+            }
+        }
+    }
+    check(exact, "glyph masks blend byte for byte as the scalar source-over, at every coverage");
+}
+
+// The gradient's colour table is kept while the stops stay the same: a
+// different gradient after it on the same canvas gets its own colours.
+void gradientTableKept() {
+    Image target = canvas(8, 8);
+    RasterPaintBackend backend(target);
+    Painter p(backend);
+    const std::array<GradientStop, 2> red{GradientStop{0, rgba(255, 0, 0, 255)}, GradientStop{1, rgba(255, 0, 0, 255)}};
+    const std::array<GradientStop, 2> blue{GradientStop{0, rgba(0, 0, 255, 255)}, GradientStop{1, rgba(0, 0, 255, 255)}};
+    p.fillRect({0, 0, 8, 8}, Brush::linearGradient({0, 0}, {0, 8}, red));
+    const bool first = near(at(target, 4, 4), {255, 0, 0, 255});
+    p.fillRect({0, 0, 8, 8}, Brush::linearGradient({0, 0}, {0, 8}, blue));
+    const bool second = near(at(target, 4, 4), {0, 0, 255, 255});
+    p.fillRect({0, 0, 8, 8}, Brush::linearGradient({0, 0}, {0, 8}, red));
+    check(first && second && near(at(target, 4, 4), {255, 0, 0, 255}), "each gradient in turn is drawn in its own colours");
+}
+
 } // namespace
 
 int main() {
@@ -385,5 +476,7 @@ int main() {
     images();
     pensAndHostileInput();
     imageColumns();
+    maskBlendExact();
+    gradientTableKept();
     return cfw::test::finish("PainterTest");
 }

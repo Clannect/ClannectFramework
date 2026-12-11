@@ -1746,15 +1746,112 @@ bool wouldSubstitute(const LayoutTable &gsub, std::uint16_t index, Span<const Gl
     return false;
 }
 
+namespace {
+
+// Adds a coverage table's glyphs; false for a format it does not know.
+bool addCoverage(const Data &d, std::uint32_t cov, GlyphDigest &out) {
+    if (cov == 0 || cov >= d.n) {
+        return true; // covers nothing: the subtable never applies
+    }
+    const std::uint16_t format = d.u16(cov);
+    const std::uint32_t count = d.u16(cov + 2);
+    if (format == 1) {
+        for (std::uint32_t i = 0; i < count; ++i) {
+            out.add(d.u16(cov + 4 + i * 2));
+        }
+        return true;
+    }
+    if (format == 2) {
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::uint32_t r = cov + 4 + i * 6;
+            const GlyphId first = d.u16(r), last = d.u16(r + 2);
+            if (first <= last) {
+                out.addRange(first, last);
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+GlyphDigest lookupDigest(const LayoutTable &table, std::uint16_t index) {
+    const Data d(table.table());
+    const std::uint32_t list = table.lookupList();
+    if (!table.present() || list == 0 || index >= d.u16(list)) {
+        return GlyphDigest{};
+    }
+    const bool gsub = table.kind() == TableKind::Gsub;
+    const std::uint32_t lookup = list + d.u16(list + 2 + index * 2u);
+    const std::uint16_t type = d.u16(lookup);
+    const std::uint16_t count = d.u16(lookup + 4);
+    GlyphDigest out = GlyphDigest::none();
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::uint32_t st = lookup + d.u16(lookup + 6 + i * 2);
+        std::uint16_t t = type;
+        if ((gsub && type == 7) || (!gsub && type == 9)) {
+            t = d.u16(st + 2);
+            st = st + d.u32(st + 4);
+        }
+        if (st >= d.n) {
+            continue; // never applies
+        }
+        const bool known = gsub ? (t >= 1 && t <= 8 && t != 7) : (t >= 1 && t <= 8);
+        if (!known) {
+            return GlyphDigest{};
+        }
+        const std::uint16_t format = d.u16(st);
+        const bool context = gsub ? (t == 5 || t == 6) : (t == 7 || t == 8);
+        std::uint32_t cov = 0;
+        if (context && format == 3) {
+            if (gsub ? t == 5 : t == 7) {
+                if (d.u16(st + 2) == 0) {
+                    return GlyphDigest{};
+                }
+                cov = st + d.u16(st + 6);
+            } else {
+                const std::uint32_t input = st + 4 + d.u16(st + 2) * 2u;
+                if (d.u16(input) == 0) {
+                    return GlyphDigest{};
+                }
+                cov = st + d.u16(input + 2);
+            }
+        } else if (context && format != 1 && format != 2) {
+            return GlyphDigest{};
+        } else {
+            cov = st + d.u16(st + 2);
+        }
+        if (!addCoverage(d, cov, out)) {
+            return GlyphDigest{};
+        }
+    }
+    return out;
+}
+
 void applyLookups(const FontFace &face, const Gdef &gdef, const LayoutTable &table, Span<const PlannedLookup> lookups,
                   Buffer &buffer) {
     if (!table.present()) {
         return;
     }
     Context c(face, gdef, table, buffer);
+    // The buffer's glyphs, to skip lookups that can start at none of them
+    // (substitution changes them: GSUB looks again after each lookup).
+    GlyphDigest glyphs = GlyphDigest::none();
+    bool glyphsKnown = false;
     for (const PlannedLookup &l : lookups) {
         if (buffer.len() == 0 || l.mask == 0 || buffer.maxOps <= 0) {
             return;
+        }
+        if (!glyphsKnown || table.kind() == TableKind::Gsub) {
+            glyphs = GlyphDigest::none();
+            for (const GlyphInfo &g : buffer.info) {
+                glyphs.add(g.glyph);
+            }
+            glyphsKnown = true;
+        }
+        if (!l.digest.mayMeet(glyphs)) {
+            continue;
         }
         const std::uint32_t lookup = c.lookupOffset(l.index);
         if (lookup == 0) {
@@ -1790,7 +1887,7 @@ void applyLookups(const FontFace &face, const Gdef &gdef, const LayoutTable &tab
                     break;
                 }
                 GlyphInfo &cur = buffer.cur();
-                if ((cur.mask & c.lookupMask) && c.checkGlyphProperty(cur, c.lookupProps)) {
+                if ((cur.mask & c.lookupMask) && l.digest.mayHave(cur.glyph) && c.checkGlyphProperty(cur, c.lookupProps)) {
                     (void)applyHere();
                 }
                 if (buffer.idx == 0) {
@@ -1815,7 +1912,7 @@ void applyLookups(const FontFace &face, const Gdef &gdef, const LayoutTable &tab
             }
             bool applied = false;
             const GlyphInfo &cur = buffer.cur();
-            if ((cur.mask & c.lookupMask) && c.checkGlyphProperty(cur, c.lookupProps)) {
+            if ((cur.mask & c.lookupMask) && l.digest.mayHave(cur.glyph) && c.checkGlyphProperty(cur, c.lookupProps)) {
                 applied = applyHere();
             }
             if (!applied) {

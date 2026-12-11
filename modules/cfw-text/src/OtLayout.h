@@ -117,6 +117,43 @@ private:
 
 enum class TableKind : std::uint8_t { Gsub, Gpos };
 
+// Which glyphs a lookup can start at, roughly (HarfBuzz's set digest):
+// three 64-bit masks of glyph-id bits. mayHave() false means certainly not;
+// the default has every bit set, so nothing is ruled out.
+struct GlyphDigest {
+    std::uint64_t bits[3] = {~std::uint64_t{0}, ~std::uint64_t{0}, ~std::uint64_t{0}};
+
+    static GlyphDigest none() noexcept {
+        GlyphDigest d;
+        d.bits[0] = d.bits[1] = d.bits[2] = 0;
+        return d;
+    }
+    void add(GlyphId g) noexcept {
+        bits[0] |= std::uint64_t{1} << (g & 63u);
+        bits[1] |= std::uint64_t{1} << ((g >> 4) & 63u);
+        bits[2] |= std::uint64_t{1} << ((g >> 9) & 63u);
+    }
+    void addRange(GlyphId first, GlyphId last) noexcept {
+        constexpr unsigned kShift[3] = {0, 4, 9};
+        for (int k = 0; k < 3; ++k) {
+            const unsigned a = static_cast<unsigned>(first) >> kShift[k], b = static_cast<unsigned>(last) >> kShift[k];
+            if (b - a >= 63) {
+                bits[k] = ~std::uint64_t{0};
+                continue;
+            }
+            for (unsigned v = a; v <= b; ++v) {
+                bits[k] |= std::uint64_t{1} << (v & 63u);
+            }
+        }
+    }
+    [[nodiscard]] bool mayHave(GlyphId g) const noexcept {
+        return ((bits[0] >> (g & 63u)) & (bits[1] >> ((g >> 4) & 63u)) & (bits[2] >> ((g >> 9) & 63u)) & 1u) != 0;
+    }
+    [[nodiscard]] bool mayMeet(const GlyphDigest &o) const noexcept {
+        return (bits[0] & o.bits[0]) != 0 && (bits[1] & o.bits[1]) != 0 && (bits[2] & o.bits[2]) != 0;
+    }
+};
+
 struct PlannedLookup {
     std::uint16_t index;
     std::uint32_t mask;
@@ -124,6 +161,7 @@ struct PlannedLookup {
     bool autoZwj;
     bool random = false; // the 'rand' feature: alternate 255 picks at random
     bool perSyllable = false; // GSUB: matches stay within the current glyph's syllable
+    GlyphDigest digest{};     // the glyphs it can start at (lookupDigest), or all
 };
 
 // A GSUB or GPOS table with lookups selected for a script and language.
@@ -171,6 +209,10 @@ private:
 // whole sequence as the input; with `zeroContext`, chaining rules that
 // need backtrack or lookahead do not count).
 bool wouldSubstitute(const LayoutTable &gsub, std::uint16_t index, Span<const GlyphId> glyphs, bool zeroContext);
+
+// The glyphs lookup `index` of `table` can start at: its subtables' first
+// coverage. Every glyph when that cannot be told (an unknown subtable).
+GlyphDigest lookupDigest(const LayoutTable &table, std::uint16_t index);
 
 // Applies one stage's lookups to the buffer.
 void applyLookups(const FontFace &face, const Gdef &gdef, const LayoutTable &table, Span<const PlannedLookup> lookups,

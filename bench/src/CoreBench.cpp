@@ -269,6 +269,22 @@ std::vector<Entry> runAll(const String &sceneText) {
                            }), {0.0}});
     }
 
+    // A full-window top-to-bottom gradient (a background).
+    {
+        static Image page = std::move(Image::create(1440, 900, AlphaMode::Premultiplied).value());
+        static RasterPaintBackend pageBackend(page);
+        static Painter pagePainter(pageBackend);
+        const std::array<GradientStop, 2> stops{GradientStop{0, Color::fromRgba8(30, 30, 40, 255)},
+                                                GradientStop{1, Color::fromRgba8(200, 210, 255, 255)}};
+        static const Brush background = Brush::linearGradient({0, 0}, {0, 900}, stops);
+        results.push_back({measure("gfx.gradient.1440x900", 21, 1, [&] {
+                               pagePainter.fillRect({0, 0, 1440, 900}, background);
+                           }), {0.0}});
+        results.push_back({measure("gfx.fill.solid.1440x900", 21, 1, [&] {
+                               pagePainter.fillRect({0, 0, 1440, 900}, Color{0.5f, 0.2f, 0.1f, 1});
+                           }), {0.0}});
+    }
+
     // --- Text (budget: 2,000 cached Latin runs at 14 px drawn within 1.2x
     // Qt, 2,000 uncached runs shaped within 1.5x Qt).
     if (textFont) {

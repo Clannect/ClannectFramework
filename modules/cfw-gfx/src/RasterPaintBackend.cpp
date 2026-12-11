@@ -6,9 +6,59 @@
 
 #include "cfw/image/Image.h"
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#define CFW_GFX_STREAM_FILL 1
+#define CFW_GFX_SSE2 1
+#endif
+
 namespace cfw {
 
 namespace {
+
+// A fill this large (more than the caches keep) is streamed.
+bool largeFill(int rows, int count) {
+    return static_cast<std::size_t>(rows) * static_cast<std::size_t>(count) * 4u >= (std::size_t{1} << 20);
+}
+
+// Fills `rows` rows of `count` pixels with one colour. `stream` (a large
+// area: largeFill) writes with streaming stores, which do not read each
+// line in first, as memset does.
+void fillRows(std::uint8_t *first, std::size_t stride, int rows, int count, std::uint32_t colour, bool stream) {
+#ifdef CFW_GFX_STREAM_FILL
+    if (stream) {
+        const __m128i v = _mm_set1_epi32(static_cast<int>(colour));
+        for (int y = 0; y < rows; ++y) {
+            auto *row = reinterpret_cast<std::uint32_t *>(first + static_cast<std::size_t>(y) * stride);
+            int i = 0;
+            while (i < count && (reinterpret_cast<std::uintptr_t>(row + i) & 15u) != 0) {
+                row[i++] = colour;
+            }
+            for (; i + 4 <= count; i += 4) {
+                _mm_stream_si128(reinterpret_cast<__m128i *>(row + i), v);
+            }
+            for (; i < count; ++i) {
+                row[i] = colour;
+            }
+        }
+        return; // the caller fences (streamFence) when done
+    }
+#endif
+    (void)stream;
+    for (int y = 0; y < rows; ++y) {
+        std::fill_n(reinterpret_cast<std::uint32_t *>(first + static_cast<std::size_t>(y) * stride), count, colour);
+    }
+}
+
+// After streamed fills: they are in memory before anything reads them.
+void streamFence(bool stream) {
+#ifdef CFW_GFX_STREAM_FILL
+    if (stream) {
+        _mm_sfence();
+    }
+#endif
+    (void)stream;
+}
 
 // x * y / 255, rounded, for x, y in [0, 255].
 inline std::uint32_t mul255(std::uint32_t x, std::uint32_t y) noexcept {
@@ -71,24 +121,83 @@ inline std::uint32_t mul255Packed(std::uint32_t x, std::uint32_t a) noexcept {
 
 // Source-over of one solid premultiplied colour (the text and plain-fill
 // case). Premultiplied sums cannot exceed 255, so lanes never carry.
+inline void blendSolidOverPixel(std::uint8_t *d, std::uint32_t src, std::uint32_t srcAlpha, std::uint32_t c) {
+    if (c == 0) {
+        return;
+    }
+    const std::uint32_t sc = c == 255 ? src : mul255Packed(src, c);
+    const std::uint32_t a = c == 255 ? srcAlpha : mul255(srcAlpha, c);
+    std::uint32_t out = sc;
+    if (a != 255) {
+        std::uint32_t dst;
+        std::memcpy(&dst, d, 4);
+        out = sc + mul255Packed(dst, 255u - a);
+    }
+    std::memcpy(d, &out, 4);
+}
+
+#ifdef CFW_GFX_SSE2
+// mul255 in each 16-bit lane: (t + (t >> 8)) >> 8 with t = x * y + 128,
+// as the scalar one (every intermediate fits in 16 bits).
+inline __m128i mul255x8(__m128i x, __m128i y) {
+    const __m128i t = _mm_add_epi16(_mm_mullo_epi16(x, y), _mm_set1_epi16(128));
+    return _mm_srli_epi16(_mm_add_epi16(t, _mm_srli_epi16(t, 8)), 8);
+}
+
+// Two pixels (16-bit lanes): colour times coverage, plus the destination
+// times what that leaves (255 - the covered alpha, lane 3 of each pixel).
+inline __m128i overTwo(__m128i src, __m128i dst, __m128i cov) {
+    const __m128i sc = mul255x8(src, cov);
+    __m128i a = _mm_shufflelo_epi16(sc, _MM_SHUFFLE(3, 3, 3, 3));
+    a = _mm_shufflehi_epi16(a, _MM_SHUFFLE(3, 3, 3, 3));
+    return _mm_add_epi16(sc, mul255x8(dst, _mm_sub_epi16(_mm_set1_epi16(255), a)));
+}
+#endif
+
 void blendSolidOver(std::uint8_t *d, const std::uint8_t *s, const std::uint8_t *coverage, int count) {
     std::uint32_t src;
     std::memcpy(&src, s, 4);
     const std::uint32_t srcAlpha = s[3];
-    for (int i = 0; i < count; ++i, d += 4) {
-        const std::uint32_t c = coverage[i];
-        if (c == 0) {
+    int i = 0;
+#ifdef CFW_GFX_SSE2
+    // Four pixels at a time, the same arithmetic in 16-bit lanes; four
+    // empty ones skipped, four full ones of an opaque colour stored.
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i src16 = _mm_unpacklo_epi8(_mm_set1_epi32(static_cast<int>(src)), zero);
+    const __m128i full = _mm_set1_epi32(static_cast<int>(src));
+    for (; i + 4 <= count; i += 4) {
+        std::uint32_t four;
+        std::memcpy(&four, coverage + i, 4);
+        if (four == 0) {
             continue;
         }
-        const std::uint32_t sc = c == 255 ? src : mul255Packed(src, c);
-        const std::uint32_t a = c == 255 ? srcAlpha : mul255(srcAlpha, c);
-        std::uint32_t out = sc;
-        if (a != 255) {
-            std::uint32_t dst;
-            std::memcpy(&dst, d, 4);
-            out = sc + mul255Packed(dst, 255u - a);
+        std::uint8_t *p = d + static_cast<std::size_t>(i) * 4u;
+        if (four == 0xFFFFFFFFu && srcAlpha == 255) {
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(p), full);
+            continue;
         }
-        std::memcpy(d, &out, 4);
+        // Each coverage byte repeated over its pixel's four channels.
+        __m128i c = _mm_cvtsi32_si128(static_cast<int>(four));
+        c = _mm_unpacklo_epi8(c, c);
+        c = _mm_unpacklo_epi16(c, c);
+        const __m128i dst = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+        const __m128i lo = overTwo(src16, _mm_unpacklo_epi8(dst, zero), _mm_unpacklo_epi8(c, zero));
+        const __m128i hi = overTwo(src16, _mm_unpackhi_epi8(dst, zero), _mm_unpackhi_epi8(c, zero));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(p), _mm_packus_epi16(lo, hi));
+    }
+#endif
+    for (; i < count; ++i) {
+        blendSolidOverPixel(d + static_cast<std::size_t>(i) * 4u, src, srcAlpha, coverage[i]);
+    }
+}
+
+// A glyph mask (or any coverage block) of one solid colour, source-over,
+// straight into the target: the text case, row by row without a call
+// through the blend table.
+void blendMaskOver(std::uint8_t *target, std::size_t stride, const std::uint8_t *s, const std::uint8_t *mask,
+                   std::ptrdiff_t maskStride, int width, int height) {
+    for (int y = 0; y < height; ++y, target += stride, mask += maskStride) {
+        blendSolidOver(target, s, mask, width);
     }
 }
 
@@ -250,6 +359,12 @@ const std::uint8_t *RasterPaintBackend::clipMask() const noexcept {
 
 void RasterPaintBackend::buildGradientTable(const Brush &brush) {
     const Span<const GradientStop> stops = brush.stops();
+    // The same stops as last time (a background repainted): the table stands.
+    if (m_gradientBuilt && std::equal(stops.begin(), stops.end(), m_gradientStops.begin(), m_gradientStops.end())) {
+        return;
+    }
+    m_gradientStops.assign(stops.begin(), stops.end());
+    m_gradientBuilt = true;
     std::size_t k = 0;
     const auto premul = [](const Color &c) {
         const float a = std::clamp(c.a, 0.0f, 1.0f);
@@ -356,12 +471,32 @@ void RasterPaintBackend::fillPath(const PainterPath &path, const Transform2D &tr
                 (state.blend == BlendMode::SourceOver || state.blend == BlendMode::Source)) {
                 std::uint32_t colour;
                 std::memcpy(&colour, source.color.data(), 4);
+                fillRows(m_target.pixels().data() + static_cast<std::size_t>(y0) * m_target.stride() +
+                             static_cast<std::size_t>(x0) * 4u,
+                         m_target.stride(), y1 - y0, x1 - x0, colour, largeFill(y1 - y0, x1 - x0));
+                streamFence(largeFill(y1 - y0, x1 - x0));
+                return;
+            }
+            // A gradient with one colour per row (a top-to-bottom one): each
+            // opaque row written as that colour, the rest blended.
+            const bool replaces = opacity == 256 && clipMask() == nullptr &&
+                                  (state.blend == BlendMode::SourceOver || state.blend == BlendMode::Source);
+            if (source.rowConstant && replaces) {
+                const bool large = largeFill(y1 - y0, x1 - x0); // streamed, row by row
                 for (int y = y0; y < y1; ++y) {
-                    auto *row = reinterpret_cast<std::uint32_t *>(m_target.pixels().data() +
-                                                                  static_cast<std::size_t>(y) * m_target.stride()) +
-                                x0;
-                    std::fill_n(row, x1 - x0, colour);
+                    std::uint8_t c[4];
+                    fetch(source, y, x0, 1, c);
+                    if (c[3] == 255 || state.blend == BlendMode::Source) {
+                        std::uint32_t colour;
+                        std::memcpy(&colour, c, 4);
+                        fillRows(m_target.pixels().data() + static_cast<std::size_t>(y) * m_target.stride() +
+                                     static_cast<std::size_t>(x0) * 4u,
+                                 m_target.stride(), 1, x1 - x0, colour, large);
+                    } else {
+                        paintSpan(source, state, opacity, y, x0, x1 - x0, m_full.data());
+                    }
                 }
+                streamFence(large);
                 return;
             }
             for (int y = y0; y < y1; ++y) {
@@ -392,6 +527,18 @@ void RasterPaintBackend::fillMasks(Span<const MaskBlit> masks, const Brush &brus
     const BlendFn blend = blendFor(state.blend);
     std::uint8_t *pixels = m_target.pixels().data();
     const std::size_t stride = m_target.stride();
+    if (direct && state.blend == BlendMode::SourceOver) {
+        for (const MaskBlit &m : masks) {
+            const Recti r = m.target.intersected(box);
+            if (r.width > 0 && r.height > 0) {
+                blendMaskOver(pixels + static_cast<std::size_t>(r.y) * stride + static_cast<std::size_t>(r.x) * 4u, stride,
+                              source.color.data(),
+                              m.pixels + static_cast<std::ptrdiff_t>(r.y - m.target.y) * m.stride + (r.x - m.target.x), m.stride,
+                              r.width, r.height);
+            }
+        }
+        return;
+    }
     for (const MaskBlit &m : masks) {
         const Recti r = m.target.intersected(box);
         for (int y = r.y; y < r.bottom(); ++y) {

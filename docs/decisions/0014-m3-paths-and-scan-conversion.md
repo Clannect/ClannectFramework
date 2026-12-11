@@ -130,13 +130,20 @@ renders the scenes with QPainter and commits the PNGs. `PainterGoldenTest` rende
 
 Measured on the same machine:
 
-- **10,000 anti-aliased, semi-transparent rounded rectangles at 1440p:** CFW takes 150 ms; Qt 6.11's
-  QPainter takes 770 ms with `drawRoundedRect`. That is 0.2× Qt's time; the budget is ≤ 1.2×. (It was
-  290 ms. Solid source-over now blends two channels at a time, with the same rounding.)
-- **2,000 cached Latin text runs at 14 px** (DejaVu Sans): 19 ms. Qt draws the same runs' `QGlyphRun`s in
-  19.9 ms, measured through PySide6, so Qt's figure includes some Python overhead. That is about 1.0×;
-  the budget is ≤ 1.2×.
-- **2,000 uncached runs shaped:** 34 ms. Qt's uncached `QTextLayout` takes 32 ms; the budget is ≤ 1.5×.
+Measured again on 2026-12-11 (i5-12450H, Linux, `cfw-bench --repeat 5` against Qt 6.11.2's QPainter through
+PySide6, offscreen, the same shapes, labels and font). The figures first recorded here (Qt at 770 ms for the
+rectangles, 32 ms for shaping) could not be reproduced: run the same way, Qt is much faster than that, so
+they are replaced.
+
+- **10,000 anti-aliased, semi-transparent rounded rectangles at 1440p:** CFW takes 102 ms; Qt's
+  `drawRoundedRect` takes 138 ms (213 ms with an outline pen). That is 0.74× Qt's time; the budget is
+  ≤ 1.2×. (It was 290 ms, then 133 ms. Solid source-over blends two channels at a time, then four pixels
+  at a time with SSE2, with the same rounding.)
+- **2,000 cached Latin text runs at 14 px** (DejaVu Sans): 8.8 ms. Qt draws the same runs' `QGlyphRun`s in
+  12.0 ms, measured through PySide6, so Qt's figure includes some Python overhead. That is 0.73×; the
+  budget is ≤ 1.2×. (It was 13.8 ms, 1.19×.)
+- **2,000 uncached runs shaped:** 6.6 ms. Qt's uncached `QTextLayout` takes 13.1 ms: 0.50×; the budget
+  is ≤ 1.5×. (It was 22.2 ms, 1.7×, over budget, before lookups were skipped by glyph digest.)
 - **Allocations per repainted frame, steady state:** 0. `cfw-bench` gates this on every build with a
   UI-like frame (panels, outlines, dashes, a gradient, a clipped rotated image, 40 text labels), and also
   checks the fill and cached-text benchmarks.

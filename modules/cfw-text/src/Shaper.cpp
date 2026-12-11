@@ -994,6 +994,14 @@ const Shaper::Plan &Shaper::plan(const FontFace &face, Script script, TextDirect
         sortMerge(st);
     }
     sortMerge(gpos);
+    for (std::vector<ot::PlannedLookup> &st : p->gsubStages) {
+        for (ot::PlannedLookup &l : st) {
+            l.digest = ot::lookupDigest(p->gsub, l.index);
+        }
+    }
+    for (ot::PlannedLookup &l : gpos) {
+        l.digest = ot::lookupDigest(p->gpos, l.index);
+    }
     p->gposLookups = std::move(gpos);
     // Features on part of the text, in the order given.
     for (const FontFeature &f : features) {

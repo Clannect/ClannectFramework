@@ -101,9 +101,24 @@ Clannect Capture, and all of it is general-purpose. Before 1.0, the API may chan
     went from 0.57 ms to 0.21 ms, and a timeline waveform of small bars from 1.55 ms to 0.18 ms.
   - `PainterPath::isRect` is new.
 
-- **Gradients constant along a row are 8× faster.** A top-to-bottom gradient, for example, is now filled
-  with one colour per row instead of being worked out pixel by pixel. The pixels are byte-identical to
-  before. A full 1440×900 gradient went from 4.4 ms to 0.56 ms; Qt 6.11's raster engine takes 0.16 ms.
+- **Gradients constant along a row are 40× faster.** A top-to-bottom gradient, for example, is now filled
+  with one colour per row instead of being worked out pixel by pixel. Opaque rows are written straight in,
+  and the gradient's colour table is kept while its stops stay the same. The pixels are byte-identical to
+  before. A full 1440×900 gradient went from 4.4 ms to 0.11 ms; Qt 6.11's raster engine takes 0.13–0.15 ms.
+
+- **Large solid fills are streamed.** An opaque fill of more than 1 MB is written with streaming stores
+  (SSE2 on x86), which do not read each cache line first. A full 1440×900 fill takes 0.11 ms, against
+  0.21 ms before.
+
+- **Text and solid shapes blend four pixels at a time** (SSE2 on x86; the scalar code elsewhere), with
+  byte-identical pixels. Glyph masks also skip the per-row blend call. Drawing 2,000 prepared labels went
+  from 13.8 ms to 8.8 ms (Qt: 12.0 ms), and 10,000 rounded rectangles from 133 ms to 102 ms (Qt: 138 ms).
+
+- **Shaping is 3.4× faster.** Each planned lookup now carries a small digest of the glyphs it can start at,
+  as HarfBuzz does, so lookups that cannot apply to a run are skipped whole, and glyphs they cannot apply
+  to are passed over without reading the subtables. Shaping 2,000 Latin labels went from 22.2 ms to
+  6.6 ms (Qt: 13.1 ms). The output is unchanged: every glyph, cluster and position still matches
+  HarfBuzz in `ShaperTest`.
 
 ## Fixed
 
