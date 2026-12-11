@@ -144,6 +144,7 @@ struct TextLayout::Scratch {
     std::vector<float> advance;         // per code point, pixels
     std::vector<Item> items;
     std::vector<std::uint32_t> itemGlyphStart; // per item, into glyphs; one extra at the end
+    std::vector<std::uint8_t> itemMonotonic;   // per item: its clusters run in order
     std::vector<ItemGlyph> glyphs;
     std::vector<char32_t> shapingText;
     std::vector<std::uint32_t> clusters;
@@ -157,7 +158,7 @@ struct TextLayout::Scratch {
     std::vector<Slice> slices;
 };
 
-TextLayout::TextLayout() : m_scratch(std::make_unique<Scratch>()) {}
+TextLayout::TextLayout() = default;
 TextLayout::~TextLayout() = default;
 TextLayout::TextLayout(TextLayout &&) noexcept = default;
 TextLayout &TextLayout::operator=(TextLayout &&) noexcept = default;
@@ -213,7 +214,10 @@ void TextLayout::layout(const TextStyle &style, const TextLayoutOptions &options
 }
 
 void TextLayout::build(const TextStyle &style, const TextLayoutOptions &options, ShapeCache &cache) {
-    Scratch &s = *m_scratch;
+    // One set of working buffers per thread, kept warm: a new layout
+    // allocates nothing for them (each layout used to have its own).
+    thread_local Scratch scratch;
+    Scratch &s = scratch;
     m_glyphs.clear();
     m_lines.clear();
     m_fonts.clear();
@@ -357,6 +361,18 @@ void TextLayout::build(const TextStyle &style, const TextLayoutOptions &options,
                 s.advance[cluster] += static_cast<float>(g.xAdvance) * scale;
                 s.clusters.push_back(cluster);
             }
+            if (std::is_sorted(s.clusters.begin(), s.clusters.end())) {
+                // As shaped left to right: each glyph's cluster ends where the
+                // next larger one starts, found in one sweep from the end.
+                std::uint32_t after = item.end;
+                for (std::size_t k = s.glyphs.size(); k-- > first;) {
+                    if (k + 1 < s.glyphs.size() && s.glyphs[k + 1].cluster != s.glyphs[k].cluster) {
+                        after = s.glyphs[k + 1].cluster;
+                    }
+                    s.glyphs[k].clusterEnd = after;
+                }
+                continue;
+            }
             std::sort(s.clusters.begin(), s.clusters.end());
             for (std::size_t k = first; k < s.glyphs.size(); ++k) {
                 const auto next = std::upper_bound(s.clusters.begin(), s.clusters.end(), s.glyphs[k].cluster);
@@ -366,6 +382,18 @@ void TextLayout::build(const TextStyle &style, const TextLayoutOptions &options,
             }
         }
         s.itemGlyphStart.push_back(static_cast<std::uint32_t>(s.glyphs.size()));
+        // Whether each item's clusters run in order (they do, as shaped).
+        s.itemMonotonic.assign(s.items.size(), 1);
+        for (std::size_t k = 0; k < s.items.size(); ++k) {
+            const bool down = s.items[k].level & 1;
+            for (std::uint32_t gi = s.itemGlyphStart[k] + 1; gi < s.itemGlyphStart[k + 1]; ++gi) {
+                const std::uint32_t a = s.glyphs[gi - 1].cluster, b = s.glyphs[gi].cluster;
+                if (down ? b > a : b < a) {
+                    s.itemMonotonic[k] = 0;
+                    break;
+                }
+            }
+        }
 
         // Lines.
         std::size_t lineStart = p0;
@@ -489,8 +517,23 @@ void TextLayout::build(const TextStyle &style, const TextLayoutOptions &options,
                 addMetrics(*m_fonts[item.font]);
                 const bool itemRtl = item.level & 1;
                 // Glyphs of the slice, and each cluster's extent for carets.
-                const std::uint32_t g0 = s.itemGlyphStart[slice.item];
-                const std::uint32_t g1 = s.itemGlyphStart[slice.item + 1];
+                std::uint32_t g0 = s.itemGlyphStart[slice.item];
+                std::uint32_t g1 = s.itemGlyphStart[slice.item + 1];
+                // Only the glyphs of this line's slice: clusters run in order
+                // (up left to right, down right to left), so a binary search
+                // finds them, instead of every line going through the whole
+                // paragraph's glyphs.
+                if (s.itemMonotonic[slice.item]) {
+                    const auto *b0 = s.glyphs.data() + g0;
+                    const auto *b1 = s.glyphs.data() + g1;
+                    if (!itemRtl) {
+                        g0 = static_cast<std::uint32_t>(std::partition_point(b0, b1, [&](const Scratch::ItemGlyph &g) { return g.cluster < slice.start; }) - s.glyphs.data());
+                        g1 = static_cast<std::uint32_t>(std::partition_point(static_cast<const Scratch::ItemGlyph *>(s.glyphs.data() + g0), b1, [&](const Scratch::ItemGlyph &g) { return g.cluster < slice.end; }) - s.glyphs.data());
+                    } else {
+                        g0 = static_cast<std::uint32_t>(std::partition_point(b0, b1, [&](const Scratch::ItemGlyph &g) { return g.cluster >= slice.end; }) - s.glyphs.data());
+                        g1 = static_cast<std::uint32_t>(std::partition_point(static_cast<const Scratch::ItemGlyph *>(s.glyphs.data() + g0), b1, [&](const Scratch::ItemGlyph &g) { return g.cluster >= slice.start; }) - s.glyphs.data());
+                    }
+                }
                 for (std::uint32_t gi = g0; gi < g1;) {
                     const std::uint32_t cluster = s.glyphs[gi].cluster;
                     std::uint32_t gj = gi;
@@ -508,6 +551,15 @@ void TextLayout::build(const TextStyle &style, const TextLayoutOptions &options,
                         const std::uint32_t next = std::min(s.glyphs[gi].clusterEnd, slice.end);
                         const float w = x - clusterX;
                         const std::uint32_t count = next - cluster;
+                        if (count == 1) {
+                            // The loop below with k = 0, rounding as it does.
+                            const float b = clusterX + w;
+                            m_edgeLeft[cluster] = itemRtl ? clusterX + w - (b - clusterX) : clusterX;
+                            m_edgeRight[cluster] = itemRtl ? clusterX + w - (clusterX - clusterX) : b;
+                            m_lineOf[cluster] = lineIndex;
+                            gi = gj;
+                            continue;
+                        }
                         for (std::uint32_t c = cluster; c < next; ++c) {
                             const float k = static_cast<float>(c - cluster);
                             const float a = clusterX + w * k / static_cast<float>(count);

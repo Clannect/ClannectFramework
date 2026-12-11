@@ -5,6 +5,13 @@
 
 #include "cfw/core/Contract.h"
 
+// x86-64 with GCC or Clang: the CPU's SHA instructions when it has them
+// (checked once at run time), the portable rounds otherwise.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define CFW_SHA256_NI 1
+#include <immintrin.h>
+#endif
+
 namespace cfw {
 
 namespace {
@@ -20,6 +27,51 @@ constexpr std::uint32_t kRoundConstants[64] = {
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
 
 constexpr std::uint32_t rotr(std::uint32_t x, int n) noexcept { return (x >> n) | (x << (32 - n)); }
+
+#if CFW_SHA256_NI
+bool hasShaInstructions() noexcept {
+    static const bool has = [] {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
+    }();
+    return has;
+}
+
+// The 64 rounds of each block by SHA256RNDS2 (two rounds an instruction)
+// and the message schedule by SHA256MSG1/MSG2. The state is kept as the
+// instructions want it: ABEF and CDGH.
+__attribute__((target("sha,sse4.1"))) void compressNi(std::uint32_t *state, const std::uint8_t *data, std::size_t count) noexcept {
+    const __m128i byteSwap = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    __m128i tmp = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(state)), 0xB1);      // CDAB
+    __m128i cdgh = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(state + 4)), 0x1B); // HGFE
+    __m128i abef = _mm_alignr_epi8(tmp, cdgh, 8);
+    cdgh = _mm_blend_epi16(cdgh, tmp, 0xF0);
+    for (; count > 0; --count, data += 64) {
+        const __m128i abefStart = abef;
+        const __m128i cdghStart = cdgh;
+        __m128i w[16];
+        for (int g = 0; g < 4; ++g) {
+            w[g] = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(data + 16 * g)), byteSwap);
+        }
+        for (int g = 4; g < 16; ++g) {
+            const __m128i partial = _mm_add_epi32(_mm_sha256msg1_epu32(w[g - 4], w[g - 3]), _mm_alignr_epi8(w[g - 1], w[g - 2], 4));
+            w[g] = _mm_sha256msg2_epu32(partial, w[g - 1]);
+        }
+        for (int g = 0; g < 16; ++g) {
+            __m128i k = _mm_add_epi32(w[g], _mm_loadu_si128(reinterpret_cast<const __m128i *>(kRoundConstants + 4 * g)));
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, k);
+            k = _mm_shuffle_epi32(k, 0x0E);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, k);
+        }
+        abef = _mm_add_epi32(abef, abefStart);
+        cdgh = _mm_add_epi32(cdgh, cdghStart);
+    }
+    tmp = _mm_shuffle_epi32(abef, 0x1B);  // FEBA
+    cdgh = _mm_shuffle_epi32(cdgh, 0xB1); // DCHG
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(state), _mm_blend_epi16(tmp, cdgh, 0xF0));    // DCBA
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(state + 4), _mm_alignr_epi8(cdgh, tmp, 8)); // HGFE
+}
+#endif
 
 } // namespace
 
@@ -60,6 +112,18 @@ void Sha256::compress(const std::uint8_t *block) noexcept {
     m_state[4] += e; m_state[5] += f; m_state[6] += g; m_state[7] += h;
 }
 
+void Sha256::compressBlocks(const std::uint8_t *blocks, std::size_t count) noexcept {
+#if CFW_SHA256_NI
+    if (hasShaInstructions()) {
+        compressNi(m_state.data(), blocks, count);
+        return;
+    }
+#endif
+    for (; count > 0; --count, blocks += 64) {
+        compress(blocks);
+    }
+}
+
 void Sha256::update(Span<const std::byte> data) noexcept {
     debugCheck(!m_finished, "Sha256::update after finish");
     const auto *bytes = reinterpret_cast<const std::uint8_t *>(data.data());
@@ -75,13 +139,14 @@ void Sha256::update(Span<const std::byte> data) noexcept {
         if (m_buffered < m_buffer.size()) {
             return;
         }
-        compress(m_buffer.data());
+        compressBlocks(m_buffer.data(), 1);
         m_buffered = 0;
     }
-    while (remaining >= 64) {
-        compress(bytes);
-        bytes += 64;
-        remaining -= 64;
+    if (remaining >= 64) {
+        const std::size_t blocks = remaining / 64;
+        compressBlocks(bytes, blocks);
+        bytes += blocks * 64;
+        remaining -= blocks * 64;
     }
     if (remaining > 0) {
         std::memcpy(m_buffer.data(), bytes, remaining);
@@ -101,14 +166,14 @@ Sha256::Digest Sha256::finish() noexcept {
     m_buffer[m_buffered++] = 0x80;
     if (m_buffered > 56) {
         std::memset(m_buffer.data() + m_buffered, 0, m_buffer.size() - m_buffered);
-        compress(m_buffer.data());
+        compressBlocks(m_buffer.data(), 1);
         m_buffered = 0;
     }
     std::memset(m_buffer.data() + m_buffered, 0, 56 - m_buffered);
     for (int i = 0; i < 8; ++i) {
         m_buffer[static_cast<std::size_t>(56 + i)] = static_cast<std::uint8_t>(bitLength >> (56 - 8 * i));
     }
-    compress(m_buffer.data());
+    compressBlocks(m_buffer.data(), 1);
     m_finished = true;
 
     Digest digest{};

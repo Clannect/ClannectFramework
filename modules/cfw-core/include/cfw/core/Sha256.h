@@ -36,6 +36,7 @@ public:
 
 private:
     void compress(const std::uint8_t *block) noexcept;
+    void compressBlocks(const std::uint8_t *blocks, std::size_t count) noexcept;
 
     std::array<std::uint32_t, 8> m_state;
     std::array<std::uint8_t, 64> m_buffer{};

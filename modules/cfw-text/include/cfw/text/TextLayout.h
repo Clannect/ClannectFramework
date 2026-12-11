@@ -143,7 +143,7 @@ public:
     [[nodiscard]] std::size_t previousCaret(std::size_t index) const;
 
 private:
-    struct Scratch;
+    struct Scratch; // working buffers of build(), one set per thread
     void build(const TextStyle &style, const TextLayoutOptions &options, ShapeCache &cache);
     [[nodiscard]] float caretX(const Line &line, std::size_t index) const;
 
@@ -168,7 +168,6 @@ private:
     std::vector<FontFeature> m_lastFeatures;
     FontDatabase *m_lastFallback = nullptr;
     TextLayoutOptions m_lastOptions;
-    std::unique_ptr<Scratch> m_scratch;
 };
 
 } // namespace cfw

@@ -492,8 +492,19 @@ void resolveBidi(Span<const BC> classes, Span<const char32_t> text, std::optiona
 void resolveBidi(Span<const char32_t> text, std::optional<TextDirection> direction, BidiParagraph &out) {
     thread_local std::vector<BC> classes;
     classes.resize(text.size());
+    bool rtl = direction == TextDirection::RightToLeft;
     for (std::size_t i = 0; i < text.size(); ++i) {
-        classes[i] = unicode::bidiClass(text[i]);
+        const BC c = unicode::bidiClass(text[i]);
+        classes[i] = c;
+        rtl = rtl || c == BC::R || c == BC::AL || c == BC::AN || c >= BC::LRE;
+    }
+    if (!rtl) {
+        // Nothing right-to-left and no explicit controls: the paragraph is
+        // level 0 (P2/P3), numbers follow the L before them (W7), and every
+        // character stays at 0, as the rules would end.
+        out.level = 0;
+        out.levels.assign(text.size(), 0);
+        return;
     }
     resolveBidi(classes, text, direction, out);
 }

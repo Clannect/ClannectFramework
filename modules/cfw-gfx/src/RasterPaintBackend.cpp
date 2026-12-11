@@ -154,6 +154,54 @@ inline __m128i overTwo(__m128i src, __m128i dst, __m128i cov) {
 }
 #endif
 
+#ifdef CFW_GFX_SSE2
+// Bilinear samples of two pixels, with the scalar arithmetic exactly: texels
+// premultiplied if straight (mul255 by their alpha; alpha by 255, so kept),
+// top = p00 (256 - fx) + p10 fx and bottom likewise in 16-bit lanes (at most
+// 65280), then (top (256 - fy) + bottom fy + 32768) >> 16 from full 32-bit
+// products. `ta`/`tb`: p00, p10, p01, p11 as RGBA words. Writes 8 bytes.
+inline __m128i texelPair(std::uint32_t a, std::uint32_t b, bool straight) {
+    const __m128i zero = _mm_setzero_si128();
+    __m128i v = _mm_unpacklo_epi8(_mm_set_epi32(0, 0, static_cast<int>(b), static_cast<int>(a)), zero);
+    if (straight) {
+        __m128i alpha = _mm_shufflelo_epi16(v, _MM_SHUFFLE(3, 3, 3, 3));
+        alpha = _mm_shufflehi_epi16(alpha, _MM_SHUFFLE(3, 3, 3, 3));
+        const __m128i alphaLanes = _mm_set_epi16(-1, 0, 0, 0, -1, 0, 0, 0);
+        alpha = _mm_or_si128(_mm_andnot_si128(alphaLanes, alpha), _mm_and_si128(alphaLanes, _mm_set1_epi16(255)));
+        v = mul255x8(v, alpha);
+    }
+    return v;
+}
+
+inline void bilinearTwo(const std::uint32_t ta[4], std::uint32_t fxa, std::uint32_t fya, const std::uint32_t tb[4],
+                        std::uint32_t fxb, std::uint32_t fyb, bool straight, std::uint8_t *out) {
+    // Opaque texels premultiply to themselves: skipped.
+    straight = straight && ((ta[0] & ta[1] & ta[2] & ta[3] & tb[0] & tb[1] & tb[2] & tb[3]) >> 24) != 255u;
+    const __m128i p00 = texelPair(ta[0], tb[0], straight);
+    const __m128i p10 = texelPair(ta[1], tb[1], straight);
+    const __m128i p01 = texelPair(ta[2], tb[2], straight);
+    const __m128i p11 = texelPair(ta[3], tb[3], straight);
+    const auto lanes = [](std::uint32_t a, std::uint32_t b) {
+        const auto x = static_cast<short>(a), y = static_cast<short>(b);
+        return _mm_set_epi16(y, y, y, y, x, x, x, x);
+    };
+    const __m128i fx = lanes(fxa, fxb);
+    const __m128i ifx = _mm_sub_epi16(_mm_set1_epi16(256), fx);
+    const __m128i top = _mm_add_epi16(_mm_mullo_epi16(p00, ifx), _mm_mullo_epi16(p10, fx));
+    const __m128i bottom = _mm_add_epi16(_mm_mullo_epi16(p01, ifx), _mm_mullo_epi16(p11, fx));
+    const __m128i fy = lanes(fya, fyb);
+    const __m128i ify = _mm_sub_epi16(_mm_set1_epi16(256), fy);
+    const __m128i tl = _mm_mullo_epi16(top, ify), th = _mm_mulhi_epu16(top, ify);
+    const __m128i bl = _mm_mullo_epi16(bottom, fy), bh = _mm_mulhi_epu16(bottom, fy);
+    const __m128i half = _mm_set1_epi32(32768);
+    __m128i lo = _mm_add_epi32(_mm_unpacklo_epi16(tl, th), _mm_unpacklo_epi16(bl, bh));
+    __m128i hi = _mm_add_epi32(_mm_unpackhi_epi16(tl, th), _mm_unpackhi_epi16(bl, bh));
+    lo = _mm_srli_epi32(_mm_add_epi32(lo, half), 16);
+    hi = _mm_srli_epi32(_mm_add_epi32(hi, half), 16);
+    _mm_storel_epi64(reinterpret_cast<__m128i *>(out), _mm_packus_epi16(_mm_packs_epi32(lo, hi), _mm_setzero_si128()));
+}
+#endif
+
 void blendSolidOver(std::uint8_t *d, const std::uint8_t *s, const std::uint8_t *coverage, int count) {
     std::uint32_t src;
     std::memcpy(&src, s, 4);
@@ -209,6 +257,38 @@ void blendRow(std::uint8_t *d, const std::uint8_t *s, int step, const std::uint8
             blendSolidOver(d, s, coverage, count);
             return;
         }
+#ifdef CFW_GFX_SSE2
+        // A row of source pixels (an image, a gradient): four at a time, the
+        // same arithmetic as below. Four opaque pixels fully covered are
+        // stored as they are.
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i alpha = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+        int i = 0;
+        for (; i + 4 <= count; i += 4) {
+            std::uint32_t four;
+            std::memcpy(&four, coverage + i, 4);
+            if (four == 0) {
+                continue;
+            }
+            std::uint8_t *p = d + static_cast<std::size_t>(i) * 4u;
+            const __m128i src = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s + static_cast<std::size_t>(i) * 4u));
+            if (four == 0xFFFFFFFFu && _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(src, alpha), alpha)) == 0xFFFF) {
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(p), src);
+                continue;
+            }
+            __m128i c = _mm_cvtsi32_si128(static_cast<int>(four));
+            c = _mm_unpacklo_epi8(c, c);
+            c = _mm_unpacklo_epi16(c, c);
+            const __m128i dst = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+            const __m128i lo = overTwo(_mm_unpacklo_epi8(src, zero), _mm_unpacklo_epi8(dst, zero), _mm_unpacklo_epi8(c, zero));
+            const __m128i hi = overTwo(_mm_unpackhi_epi8(src, zero), _mm_unpackhi_epi8(dst, zero), _mm_unpackhi_epi8(c, zero));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(p), _mm_packus_epi16(lo, hi));
+        }
+        d += static_cast<std::size_t>(i) * 4u;
+        s += static_cast<std::size_t>(i) * 4u;
+        coverage += i;
+        count -= i;
+#endif
     }
     for (int i = 0; i < count; ++i, d += 4, s += step) {
         const std::uint32_t c = coverage[i];
@@ -625,6 +705,119 @@ void RasterPaintBackend::fetch(const Source &s, int y, int x, int count, std::ui
         fetchImageRow(s, u, v, du, count, out);
         return;
     }
+    // A linear gradient, padded: the table index steps evenly along the row.
+    // (Repeat and reflect, rare, take the general loop.)
+    if (s.affine && s.kind == SourceKind::Linear && s.spread == GradientSpread::Pad) {
+        const double t0 = ((u - s.sx) * s.dx + (v - s.sy) * s.dy) * s.invLength2;
+        const double dt = (du * s.dx + dv * s.dy) * s.invLength2;
+        const double x0 = t0 * 1023.0 + 0.5;
+        const double step = dt * 1023.0;
+        const double last = x0 + step * count;
+        if (std::isfinite(x0) && std::isfinite(step) && std::abs(x0) < 1e9 && std::abs(last) < 1e9) {
+            const std::uint8_t *table = m_gradient.data();
+            for (int i = 0; i < count; ++i) {
+                const double at = x0 + step * i;
+                const int k = at <= 0.0 ? 0 : at >= 1023.0 ? 1023 : static_cast<int>(at); // as gradientIndex's Pad
+                std::memcpy(out + static_cast<std::size_t>(i) * 4u, table + static_cast<std::size_t>(k) * 4u, 4);
+            }
+            return;
+        }
+    }
+#ifdef CFW_GFX_SSE2
+    // A radial gradient, padded: the same double arithmetic, two pixels at a
+    // time (the square root is the cost).
+    if (s.affine && s.kind == SourceKind::Radial && s.spread == GradientSpread::Pad && !s.degenerate && s.a != 0.0) {
+        const double pdx0 = u - s.fx, pdy0 = v - s.fy;
+        const double lastX = pdx0 + du * count, lastY = pdy0 + dv * count;
+        if (std::isfinite(pdx0) && std::isfinite(pdy0) && std::isfinite(lastX) && std::isfinite(lastY) &&
+            std::abs(pdx0) < 1e7 && std::abs(pdy0) < 1e7 && std::abs(lastX) < 1e7 && std::abs(lastY) < 1e7) {
+            const std::uint8_t *table = m_gradient.data();
+            const __m128d cdx = _mm_set1_pd(s.cdx), cdy = _mm_set1_pd(s.cdy), a = _mm_set1_pd(s.a);
+            const __m128d zero = _mm_setzero_pd(), top = _mm_set1_pd(1023.0), scale = _mm_set1_pd(1023.0),
+                          half = _mm_set1_pd(0.5);
+            const auto index = [&](__m128d i) {
+                const __m128d qx = _mm_add_pd(_mm_set1_pd(pdx0), _mm_mul_pd(i, _mm_set1_pd(du)));
+                const __m128d qy = _mm_add_pd(_mm_set1_pd(pdy0), _mm_mul_pd(i, _mm_set1_pd(dv)));
+                const __m128d b = _mm_add_pd(_mm_mul_pd(qx, cdx), _mm_mul_pd(qy, cdy));
+                const __m128d c = _mm_add_pd(_mm_mul_pd(qx, qx), _mm_mul_pd(qy, qy));
+                const __m128d disc = _mm_max_pd(_mm_sub_pd(_mm_mul_pd(b, b), _mm_mul_pd(a, c)), zero);
+                const __m128d t = _mm_div_pd(_mm_sub_pd(b, _mm_sqrt_pd(disc)), a);
+                const __m128d at = _mm_min_pd(_mm_max_pd(_mm_add_pd(_mm_mul_pd(t, scale), half), zero), top);
+                return _mm_cvttpd_epi32(at); // truncation, as the cast in gradientIndex
+            };
+            int i = 0;
+            for (; i + 2 <= count; i += 2) {
+                const __m128i k = index(_mm_set_pd(i + 1, i));
+                const int k0 = _mm_cvtsi128_si32(k), k1 = _mm_cvtsi128_si32(_mm_srli_si128(k, 4));
+                std::memcpy(out + static_cast<std::size_t>(i) * 4u, table + static_cast<std::size_t>(k0) * 4u, 4);
+                std::memcpy(out + static_cast<std::size_t>(i + 1) * 4u, table + static_cast<std::size_t>(k1) * 4u, 4);
+            }
+            if (i < count) {
+                const int k0 = _mm_cvtsi128_si32(index(_mm_set1_pd(i)));
+                std::memcpy(out + static_cast<std::size_t>(i) * 4u, table + static_cast<std::size_t>(k0) * 4u, 4);
+            }
+            return;
+        }
+    }
+    // A transformed image (rotated, say), smooth: the general loop's
+    // arithmetic per pixel, the sampling two pixels at a time.
+    if (s.kind == SourceKind::Image && s.affine && s.smooth && !s.tinted) {
+        const Image &img = *s.image;
+        const std::size_t stride = img.stride();
+        const std::uint8_t *base = img.pixels().data();
+        const int periodX = s.x1 - s.x0;
+        const int periodY = s.y1 - s.y0;
+        const auto cx = [&](int i0) { return s.tile ? wrap(i0, s.x0, periodX) : std::clamp(i0, s.x0, s.x1 - 1); };
+        const auto cy = [&](int i0) { return s.tile ? wrap(i0, s.y0, periodY) : std::clamp(i0, s.y0, s.y1 - 1); };
+        const auto load = [&](int tx, int ty) {
+            std::uint32_t t;
+            std::memcpy(&t, base + static_cast<std::size_t>(ty) * stride + static_cast<std::size_t>(tx) * 4u, 4);
+            return t;
+        };
+        std::uint32_t texels[2][4];
+        std::uint32_t fxs[2], fys[2];
+        std::uint8_t *dest[2];
+        int n = 0;
+        const auto flush = [&] {
+            std::uint8_t two[8];
+            bilinearTwo(texels[0], fxs[0], fys[0], texels[n - 1], fxs[n - 1], fys[n - 1], s.straight, two);
+            std::memcpy(dest[0], two, 4);
+            if (n == 2) {
+                std::memcpy(dest[1], two + 4, 4);
+            }
+            n = 0;
+        };
+        for (int i = 0; i < count; ++i, u += du, v += dv) {
+            std::uint8_t *o = out + static_cast<std::size_t>(i) * 4u;
+            if (!std::isfinite(u) || !std::isfinite(v) || std::abs(u) > 1e9 || std::abs(v) > 1e9) {
+                std::memset(o, 0, 4);
+                continue;
+            }
+            const double fxd = u - 0.5;
+            const double fyd = v - 0.5;
+            // std::floor without the library call (exact below 1e9).
+            int ix = static_cast<int>(fxd);
+            ix -= fxd < static_cast<double>(ix) ? 1 : 0;
+            int iy = static_cast<int>(fyd);
+            iy -= fyd < static_cast<double>(iy) ? 1 : 0;
+            fxs[n] = static_cast<std::uint32_t>((fxd - static_cast<double>(ix)) * 256.0);
+            fys[n] = static_cast<std::uint32_t>((fyd - static_cast<double>(iy)) * 256.0);
+            const int ax = cx(ix), bx = cx(ix + 1), ay = cy(iy), by = cy(iy + 1);
+            texels[n][0] = load(ax, ay);
+            texels[n][1] = load(bx, ay);
+            texels[n][2] = load(ax, by);
+            texels[n][3] = load(bx, by);
+            dest[n++] = o;
+            if (n == 2) {
+                flush();
+            }
+        }
+        if (n > 0) {
+            flush();
+        }
+        return;
+    }
+#endif
 
     for (int i = 0; i < count; ++i, u += du, v += dv, w += dw, out += 4) {
         double gx = u;
@@ -788,7 +981,31 @@ void RasterPaintBackend::fetchImageRow(const Source &s, double u, double v, doub
         m_columnStep = du;
         m_columnKey = key;
     }
-    for (int i = 0; i < count; ++i, out += 4) {
+    int first = 0;
+#ifdef CFW_GFX_SSE2
+    if (s.smooth && !s.tinted) {
+        for (; first + 2 <= count; first += 2) {
+            const std::size_t k = static_cast<std::size_t>(first);
+            const int a0 = m_columnA[k], a1 = m_columnA[k + 1];
+            if (a0 < 0 || a1 < 0) {
+                break; // the scalar loop takes it from here
+            }
+            const int b0 = m_columnB[k], b1 = m_columnB[k + 1];
+            std::uint32_t ta[4], tb[4];
+            std::memcpy(&ta[0], rowA + static_cast<std::size_t>(a0) * 4u, 4);
+            std::memcpy(&ta[1], rowA + static_cast<std::size_t>(b0) * 4u, 4);
+            std::memcpy(&ta[2], rowB + static_cast<std::size_t>(a0) * 4u, 4);
+            std::memcpy(&ta[3], rowB + static_cast<std::size_t>(b0) * 4u, 4);
+            std::memcpy(&tb[0], rowA + static_cast<std::size_t>(a1) * 4u, 4);
+            std::memcpy(&tb[1], rowA + static_cast<std::size_t>(b1) * 4u, 4);
+            std::memcpy(&tb[2], rowB + static_cast<std::size_t>(a1) * 4u, 4);
+            std::memcpy(&tb[3], rowB + static_cast<std::size_t>(b1) * 4u, 4);
+            bilinearTwo(ta, m_columnWeight[k], fy, tb, m_columnWeight[k + 1], fy, s.straight, out + k * 4u);
+        }
+    }
+#endif
+    out += static_cast<std::size_t>(first) * 4u;
+    for (int i = first; i < count; ++i, out += 4) {
         const std::size_t k = static_cast<std::size_t>(i);
         const int ax = m_columnA[k];
         if (ax < 0) {

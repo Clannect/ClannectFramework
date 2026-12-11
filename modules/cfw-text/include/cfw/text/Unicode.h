@@ -9,6 +9,7 @@
 //
 // Threads: stateless, constant data. Allocates: nothing.
 
+#include <array>
 #include <optional>
 
 #include "cfw/core/String.h"
@@ -17,7 +18,7 @@
 namespace cfw::unicode {
 
 // Every property of one code point, from one table lookup.
-struct Properties {
+struct alignas(16) Properties { // 16 bytes: copied in two clean moves (13 made the copies stall)
     GeneralCategory generalCategory;
     Script script;
     BidiClass bidiClass;
@@ -33,7 +34,16 @@ struct Properties {
     std::uint8_t combiningClass;
 };
 
-[[nodiscard]] Properties properties(char32_t c) noexcept;
+namespace detail {
+// Latin-1's properties, built at compile time: most text is ASCII, and its
+// lookups are then one load, inlined.
+extern const std::array<Properties, 256> kLatin1;
+[[nodiscard]] Properties propertiesBeyondLatin1(char32_t c) noexcept;
+} // namespace detail
+
+[[nodiscard]] inline Properties properties(char32_t c) noexcept {
+    return c < 256 ? detail::kLatin1[c] : detail::propertiesBeyondLatin1(c);
+}
 
 [[nodiscard]] inline GeneralCategory generalCategory(char32_t c) noexcept { return properties(c).generalCategory; }
 [[nodiscard]] inline Script script(char32_t c) noexcept { return properties(c).script; }

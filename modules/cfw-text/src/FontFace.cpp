@@ -736,6 +736,9 @@ Result<std::shared_ptr<const FontFace>> FontFace::load(Data data, std::uint32_t 
     if (Result<void> parsed = face->parse(index); !parsed) {
         return parsed.error();
     }
+    for (char32_t c = 0; c < 256; ++c) {
+        face->m_latin1[c] = face->lookupGlyph(c);
+    }
     return std::shared_ptr<const FontFace>(std::move(face));
 }
 
@@ -1074,6 +1077,10 @@ Result<void> FontFace::parse(std::uint32_t index) {
 // ---- Character mapping ----
 
 GlyphId FontFace::glyphIndex(char32_t c) const noexcept {
+    return c < 256 ? m_latin1[c] : lookupGlyph(c);
+}
+
+GlyphId FontFace::lookupGlyph(char32_t c) const noexcept {
     if (m_cmap == 0) {
         return 0;
     }

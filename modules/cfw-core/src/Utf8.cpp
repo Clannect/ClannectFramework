@@ -1,5 +1,8 @@
 #include "cfw/core/Utf8.h"
 
+#include <algorithm>
+#include <cstring>
+
 namespace cfw {
 
 namespace {
@@ -146,22 +149,57 @@ std::size_t countCodepoints(StringView text) noexcept {
 }
 
 Result<std::u16string> utf8ToUtf16(StringView text) {
-    std::u16string out;
-    out.reserve(text.size());
-    for (std::size_t offset = 0; offset < text.size();) {
-        const Utf8Char decoded = decodeUtf8At(text, offset);
+    const auto *p = reinterpret_cast<const unsigned char *>(text.data());
+    const std::size_t n = text.size();
+    // Exact for valid text: a unit per character, two above U+FFFF (a
+    // 4-byte lead). Counted in blocks of 127 bytes (at most 2 each) so the
+    // sum fits a byte and the loop runs wide. Invalid text stops at its
+    // first bad byte, before this count of what precedes it is passed.
+    std::size_t units = 0;
+    for (std::size_t i = 0; i < n;) {
+        const std::size_t end = std::min(n, i + 127);
+        std::uint8_t c = 0;
+        for (; i < end; ++i) {
+            c = static_cast<std::uint8_t>(c + static_cast<std::uint8_t>((p[i] & 0xC0u) != 0x80u) + static_cast<std::uint8_t>(p[i] >= 0xF0u));
+        }
+        units += c;
+    }
+    std::u16string out(units, u'\0');
+    char16_t *o = out.data();
+    std::size_t i = 0;
+    while (i < n) {
+        while (i < n && p[i] < 0x80u) { // ASCII runs: a tight loop of their own
+            *o++ = p[i++];
+        }
+        if (i >= n) {
+            break;
+        }
+        const unsigned char lead = p[i];
+        if (lead >= 0xC2u && lead <= 0xDFu && i + 1 < n && isContinuation(p[i + 1])) {
+            *o++ = static_cast<char16_t>(((lead & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu));
+            i += 2;
+            continue;
+        }
+        if (lead >= 0xE1u && lead <= 0xECu && i + 2 < n && isContinuation(p[i + 1]) && isContinuation(p[i + 2])) {
+            // Three bytes, with no overlong (E0) or surrogate (ED) lead to check.
+            *o++ = static_cast<char16_t>(((lead & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu));
+            i += 3;
+            continue;
+        }
+        const Utf8Char decoded = decodeUtf8At(text, i);
         if (!decoded.valid) {
-            return Error(ErrorCode::ParseError, "invalid UTF-8").with("offset", std::to_string(offset));
+            return Error(ErrorCode::ParseError, "invalid UTF-8").with("offset", std::to_string(i));
         }
         if (decoded.codepoint >= 0x10000u) {
             const char32_t v = decoded.codepoint - 0x10000u;
-            out += static_cast<char16_t>(0xD800u + (v >> 10));
-            out += static_cast<char16_t>(0xDC00u + (v & 0x3FFu));
+            *o++ = static_cast<char16_t>(0xD800u + (v >> 10));
+            *o++ = static_cast<char16_t>(0xDC00u + (v & 0x3FFu));
         } else {
-            out += static_cast<char16_t>(decoded.codepoint);
+            *o++ = static_cast<char16_t>(decoded.codepoint);
         }
-        offset += decoded.length;
+        i += decoded.length;
     }
+    out.resize(static_cast<std::size_t>(o - out.data()));
     return out;
 }
 
@@ -170,23 +208,49 @@ namespace {
 // Decodes UTF-16 into UTF-8. Returns the unit offset of the first unpaired
 // surrogate if `strict`, otherwise substitutes U+FFFD and returns text.size().
 std::size_t convertUtf16(std::u16string_view text, String &out, bool strict) {
-    out.reserve(out.size() + text.size());
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        const char32_t unit = text[i];
-        if (unit >= 0xD800u && unit <= 0xDBFFu && i + 1 < text.size() && text[i + 1] >= 0xDC00u &&
-            text[i + 1] <= 0xDFFFu) {
-            appendUtf8(out, 0x10000u + ((unit - 0xD800u) << 10) + (static_cast<char32_t>(text[i + 1]) - 0xDC00u));
+    const std::size_t n = text.size();
+    const char16_t *t = text.data();
+    // Room for the worst, 3 bytes a unit (a pair's 4 fit its 6), cut to
+    // size at the end: cheaper than counting first.
+    const std::size_t base = out.size();
+    out.resize(base + n * 3);
+    char *o = out.data() + base;
+    std::size_t i = 0;
+    while (i < n) {
+        while (i < n && t[i] < 0x80u) { // ASCII runs: a tight loop of their own
+            *o++ = static_cast<char>(t[i++]);
+        }
+        if (i >= n) {
+            break;
+        }
+        char32_t cp = t[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < n && t[i + 1] >= 0xDC00u && t[i + 1] <= 0xDFFFu) {
+            cp = 0x10000u + ((cp - 0xD800u) << 10) + (static_cast<char32_t>(t[i + 1]) - 0xDC00u);
             ++i;
-        } else if (isSurrogate(unit)) {
+        } else if (isSurrogate(cp)) {
             if (strict) {
+                out.resize(static_cast<std::size_t>(o - out.data()));
                 return i;
             }
-            appendUtf8(out, kReplacementCharacter);
+            cp = kReplacementCharacter;
+        }
+        ++i;
+        if (cp < 0x800u) {
+            *o++ = static_cast<char>(0xC0u | (cp >> 6));
+            *o++ = static_cast<char>(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            *o++ = static_cast<char>(0xE0u | (cp >> 12));
+            *o++ = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+            *o++ = static_cast<char>(0x80u | (cp & 0x3Fu));
         } else {
-            appendUtf8(out, unit);
+            *o++ = static_cast<char>(0xF0u | (cp >> 18));
+            *o++ = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+            *o++ = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+            *o++ = static_cast<char>(0x80u | (cp & 0x3Fu));
         }
     }
-    return text.size();
+    out.resize(static_cast<std::size_t>(o - out.data()));
+    return n;
 }
 
 } // namespace

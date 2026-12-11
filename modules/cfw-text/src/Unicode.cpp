@@ -39,7 +39,7 @@ namespace cfw::unicode {
 
 namespace {
 
-const data::Record &record(char32_t c) noexcept {
+constexpr const data::Record &record(char32_t c) noexcept {
     if (c > 0x10FFFF) {
         c = 0x10FFFF; // a noncharacter: unassigned properties
     }
@@ -53,9 +53,7 @@ char32_t lookup(const data::Pair *begin, const data::Pair *end, char32_t c) noex
     return it != end && it->from == c ? it->to : c;
 }
 
-} // namespace
-
-Properties properties(char32_t c) noexcept {
+constexpr Properties propertiesOf(char32_t c) noexcept {
     const data::Record &r = record(c);
     return {
         static_cast<GeneralCategory>(r.generalCategory),
@@ -73,6 +71,24 @@ Properties properties(char32_t c) noexcept {
         r.combiningClass,
     };
 }
+
+constexpr std::array<Properties, 256> latin1() noexcept {
+    std::array<Properties, 256> t{};
+    for (char32_t c = 0; c < 256; ++c) {
+        t[c] = propertiesOf(c);
+    }
+    return t;
+}
+
+} // namespace
+
+namespace detail {
+
+constinit const std::array<Properties, 256> kLatin1 = latin1();
+
+Properties propertiesBeyondLatin1(char32_t c) noexcept { return propertiesOf(c); }
+
+} // namespace detail
 
 bool isMark(GeneralCategory gc) noexcept {
     return gc == GeneralCategory::Mn || gc == GeneralCategory::Mc || gc == GeneralCategory::Me;

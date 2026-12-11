@@ -103,13 +103,19 @@ class Gdef {
 public:
     void init(const FontFace &face);
     [[nodiscard]] bool hasGlyphClasses() const noexcept { return m_classDef != 0; }
-    [[nodiscard]] std::uint16_t glyphProps(GlyphId g) const noexcept;
+    [[nodiscard]] std::uint16_t glyphProps(GlyphId g) const noexcept {
+        return g < m_props.size() ? m_props[g] : lookupProps(g);
+    }
     [[nodiscard]] bool markSetCovers(std::uint32_t set, GlyphId g) const noexcept;
 
 private:
     void lookupsOf(std::uint32_t featureIndex, std::vector<std::uint16_t> &lookups) const;
+    [[nodiscard]] std::uint16_t lookupProps(GlyphId g) const noexcept;
 
     Span<const std::byte> m_table;
+    // glyphProps of the first glyphs (Latin and the like sit there), worked
+    // out at init: each shaped glyph asks, and the class search is slow.
+    std::vector<std::uint16_t> m_props;
     std::uint32_t m_classDef = 0;
     std::uint32_t m_markAttachClassDef = 0;
     std::uint32_t m_markGlyphSets = 0;

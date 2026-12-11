@@ -120,6 +120,39 @@ Clannect Capture, and all of it is general-purpose. Before 1.0, the API may chan
   6.6 ms (Qt: 13.1 ms). The output is unchanged: every glyph, cluster and position still matches
   HarfBuzz in `ShaperTest`.
 
+- **Scaled and rotated images, and diagonal and radial gradients, are 2–3.5× faster.** Smooth image
+  sampling works on two pixels at a time (SSE2 on x86), skips premultiplying when every texel is opaque,
+  and steps through rotated images without `std::floor`. Linear gradients step their table index along the
+  row; radial ones work out two pixels at a time. The pixels are byte-identical to before. A 1080p image
+  drawn at 720p went from 9.3 ms to 2.5 ms, a 1440×900 diagonal gradient from 4.1 ms to 1.3 ms, and a
+  radial one from 7.3 ms to 2.8 ms.
+
+- **Text layout is 1.8× faster.** Wrapping 20 paragraphs went from 3.7 ms to 1.7 ms (Qt: 1.9 ms), and
+  laying out 2,000 labels from 18.3 ms to 9.8 ms (Qt: 20 ms). Most of it came from a few changes:
+  - `unicode::Properties` is 16 bytes and aligned, so copying one no longer stalls. Line breaking went from
+    17 to 7 ns a character, and grapheme breaks from 6.4 to 3.2.
+  - Latin-1 character properties come from a table built at compile time.
+  - A font looks up its Latin-1 glyphs once, at load.
+  - GDEF glyph classes are kept per plan.
+  - While a lookup runs, coverage and class answers are kept. This happens only during a run, so stale
+    font data can never be read.
+  - Single substitutions apply in place.
+  - A paragraph with nothing right-to-left skips the bidi rules: all its levels are 0.
+  - Common pairs of line-break classes are decided first.
+  - The working buffers are kept per thread.
+  - Lines find their glyphs by binary search.
+
+  The output is unchanged: `ShaperTest` (against HarfBuzz) and the Unicode line-break and bidi conformance
+  tests pass as before.
+
+- **SHA-256 uses the CPU's SHA instructions when it has them** (x86-64 with SHA-NI, checked once at run
+  time; the portable rounds otherwise). 1 MB hashes in 0.52 ms instead of 3.3 ms; Qt takes 0.49 ms.
+
+- **UTF-8 ↔ UTF-16 conversion is 4× faster.** ASCII runs have a tight loop of their own, the common
+  2- and 3-byte characters are decoded inline, and the output is sized once. 1 MB of mixed text converts in
+  0.60 ms (was 2.6 ms; Qt 0.44 ms) and back in 0.44 ms (was 1.9 ms; Qt 0.30 ms). Errors are reported at
+  the same offsets as before.
+
 ## Fixed
 
 - **A crash when an animating control was removed.** A `ToggleSwitch` (or `SegmentedControl`, busy bar or

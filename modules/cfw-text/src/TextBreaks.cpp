@@ -122,8 +122,10 @@ void lineBreaks(Span<const char32_t> text, std::vector<LineBreak> &out) {
 
     // LB9/LB10: a base with its combining marks is one unit, with the base's
     // class; marks with nothing to attach to become AL.
-    thread_local std::vector<Unit> units;
+    thread_local std::vector<Unit> unitsKept;
+    std::vector<Unit> &units = unitsKept; // the thread's buffer, found once
     units.clear();
+    units.reserve(n);
     for (std::size_t i = 0; i < n; ++i) {
         const unicode::Properties p = unicode::properties(text[i]);
         const LB c = resolve(p);
@@ -132,7 +134,7 @@ void lineBreaks(Span<const char32_t> text, std::vector<LineBreak> &out) {
             units.back().endsWithZwj = c == LB::ZWJ;
             continue; // LB9: attached, and no break inside
         }
-        Unit u{};
+        Unit &u = units.emplace_back(); // filled in place: a copy of a half-built one stalled
         u.start = i;
         u.cls = (c == LB::CM || c == LB::ZWJ) ? LB::AL : c; // LB10
         u.endsWithZwj = c == LB::ZWJ;
@@ -142,7 +144,6 @@ void lineBreaks(Span<const char32_t> text, std::vector<LineBreak> &out) {
                       p.eastAsianWidth == unicode::EastAsianWidth::W || p.eastAsianWidth == unicode::EastAsianWidth::H;
         u.pictographicCn = p.extendedPictographic && p.generalCategory == GeneralCategory::Cn;
         u.dottedCircle = text[i] == U'◌';
-        units.push_back(u);
     }
 
     const std::size_t count = units.size();
@@ -167,6 +168,28 @@ void lineBreaks(Span<const char32_t> text, std::vector<LineBreak> &out) {
         const LB a = ua.cls;
         const LB b = ub.cls;
         regional = a == LB::RI ? regional + 1 : 0;
+        // The common pairs first. Letter by letter (AL/HL) every rule before
+        // LB28 that could allow a break needs a class neither side has, so
+        // LB28 holds; before a space LB7 holds unless LB4/LB5 come first.
+        if ((a == LB::AL || a == LB::HL) && (b == LB::AL || b == LB::HL)) {
+            out[ub.start] = LineBreak::None;
+            continue;
+        }
+        if (b == LB::SP && a != LB::BK && a != LB::CR && a != LB::LF && a != LB::NL) {
+            out[ub.start] = LineBreak::None;
+            continue;
+        }
+        if (a == LB::SP && (b == LB::AL || b == LB::HL)) {
+            // A word after spaces: LB18 allows the break, unless LB14 (an
+            // opening punctuation before the spaces) or LB15a (an opening
+            // quote) holds it; LB8 (ZW before) allows it too.
+            const std::ptrdiff_t k = beforeSpaces(J - 1);
+            const bool held = k >= 0 && (cls(k) == LB::OP ||
+                                         (units[static_cast<std::size_t>(k)].pi &&
+                                          (k == 0 || in(cls(k - 1), {LB::BK, LB::CR, LB::LF, LB::NL, LB::OP, LB::QU, LB::GL, LB::SP, LB::ZW}))));
+            out[ub.start] = held ? LineBreak::None : LineBreak::Allowed;
+            continue;
+        }
         const LB next = j + 1 < count ? units[j + 1].cls : LB::XX;
         const bool eot = j + 1 >= count;
         const LB before = j >= 2 ? units[j - 2].cls : LB::XX;

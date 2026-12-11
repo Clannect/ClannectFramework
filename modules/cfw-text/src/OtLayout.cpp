@@ -1,6 +1,7 @@
 #include "OtLayout.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <optional>
 #include <cmath>
@@ -35,7 +36,69 @@ struct Data {
     }
 };
 
+// Shaping asks the same few glyphs of the same coverage and class tables
+// again and again; while a Context runs (its font data alive and unchanged)
+// the answers are kept, keyed by the table's address and the glyph. A new
+// Context starts a new generation, so nothing outlives the data it came from.
+struct LookupMemo {
+    struct Entry {
+        const std::uint8_t *at = nullptr;
+        std::uint32_t generation = 0;
+        std::uint32_t value = 0;
+        GlyphId glyph = 0;
+    };
+    std::array<Entry, 512> coverage{};
+    std::array<Entry, 512> classes{};
+    std::uint32_t generation = 0;
+    bool on = false;
+
+    void begin() noexcept {
+        if (++generation == 0) { // wrapped: old entries could match again
+            coverage = {};
+            classes = {};
+            generation = 1;
+        }
+        on = true;
+    }
+    static Entry &slot(std::array<Entry, 512> &table, const std::uint8_t *at, GlyphId g) noexcept {
+        const auto key = static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(at) >> 1) * 31u + g * 2654435761u;
+        return table[(key >> 7) & 511u];
+    }
+};
+thread_local LookupMemo t_memo;
+
+template <typename F>
+std::uint32_t memoized(std::array<LookupMemo::Entry, 512> &table, const std::uint8_t *at, GlyphId g, F &&compute) {
+    if (!t_memo.on) {
+        return compute();
+    }
+    LookupMemo::Entry &e = LookupMemo::slot(table, at, g);
+    if (e.at == at && e.glyph == g && e.generation == t_memo.generation) {
+        return e.value;
+    }
+    const std::uint32_t v = compute();
+    e = {at, t_memo.generation, v, g};
+    return v;
+}
+
+std::uint32_t coverageIndexOf(const Data &d, std::uint32_t cov, GlyphId g);
+std::uint16_t classOfUncached(const Data &d, std::uint32_t cd, GlyphId g);
+
 std::uint32_t coverageIndex(const Data &d, std::uint32_t cov, GlyphId g) {
+    if (cov == 0 || cov >= d.n) {
+        return kNotCovered;
+    }
+    return memoized(t_memo.coverage, d.p + cov, g, [&] { return coverageIndexOf(d, cov, g); });
+}
+
+std::uint16_t classOf(const Data &d, std::uint32_t cd, GlyphId g) {
+    if (cd == 0 || cd >= d.n) {
+        return 0;
+    }
+    return static_cast<std::uint16_t>(memoized(t_memo.classes, d.p + cd, g, [&] { return std::uint32_t{classOfUncached(d, cd, g)}; }));
+}
+
+std::uint32_t coverageIndexOf(const Data &d, std::uint32_t cov, GlyphId g) {
     if (cov == 0 || cov >= d.n) {
         return kNotCovered;
     }
@@ -72,7 +135,7 @@ std::uint32_t coverageIndex(const Data &d, std::uint32_t cov, GlyphId g) {
     return kNotCovered;
 }
 
-std::uint16_t classOf(const Data &d, std::uint32_t cd, GlyphId g) {
+std::uint16_t classOfUncached(const Data &d, std::uint32_t cd, GlyphId g) {
     if (cd == 0 || cd >= d.n) {
         return 0;
     }
@@ -291,6 +354,7 @@ std::uint8_t Buffer::allocateLigId() {
 
 void Gdef::init(const FontFace &face) {
     m_table = face.table(FontFace::tag("GDEF"));
+    m_props.clear();
     const Data d(m_table);
     if (d.n < 12) {
         m_classDef = m_markAttachClassDef = m_markGlyphSets = 0;
@@ -300,9 +364,13 @@ void Gdef::init(const FontFace &face) {
     m_markAttachClassDef = d.u16(10);
     const std::uint32_t version = d.u32(0);
     m_markGlyphSets = (version >= 0x00010002 && d.n >= 14) ? d.u16(12) : 0;
+    m_props.resize(std::min<std::size_t>(face.glyphCount(), 2048));
+    for (std::size_t g = 0; g < m_props.size(); ++g) {
+        m_props[g] = lookupProps(static_cast<GlyphId>(g));
+    }
 }
 
-std::uint16_t Gdef::glyphProps(GlyphId g) const noexcept {
+std::uint16_t Gdef::lookupProps(GlyphId g) const noexcept {
     const Data d(m_table);
     switch (classOf(d, m_classDef, g)) {
     case 1: return kBaseGlyph;
@@ -511,7 +579,12 @@ struct Context {
     Iterator context;
 
     Context(const FontFace &f, const Gdef &g, const LayoutTable &t, Buffer &b)
-        : face(f), gdef(g), table(t), d(t.table()), buffer(b), kind(t.kind()), hasGlyphClasses(g.hasGlyphClasses()) {}
+        : face(f), gdef(g), table(t), d(t.table()), buffer(b), kind(t.kind()), hasGlyphClasses(g.hasGlyphClasses()) {
+        t_memo.begin();
+    }
+    ~Context() { t_memo.on = false; }
+    Context(const Context &) = delete;
+    Context &operator=(const Context &) = delete;
 
     bool checkGlyphProperty(const GlyphInfo &info, std::uint32_t matchProps) const {
         const std::uint16_t props = info.glyphProps;
@@ -1899,7 +1972,13 @@ void applyLookups(const FontFace &face, const Gdef &gdef, const LayoutTable &tab
             continue;
         }
         if (table.kind() == TableKind::Gsub) {
-            buffer.clearOutput();
+            // A single substitution replaces glyph for glyph: in place, as
+            // HarfBuzz does, instead of copying every glyph to the output.
+            if (type == 1) {
+                buffer.haveOutput = false;
+            } else {
+                buffer.clearOutput();
+            }
         }
         buffer.idx = 0;
         // Each step consumes or passes a glyph; the cap only guarantees an

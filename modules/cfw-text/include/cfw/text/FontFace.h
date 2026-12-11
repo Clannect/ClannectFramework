@@ -14,7 +14,7 @@
 // missing data is simply not used.
 //
 // Threads: immutable after load; share freely. Allocates: at load (a table
-// directory and a few offsets), and in glyphOutline() only for the output
+// directory, a few offsets and a Latin-1 glyph table), and in glyphOutline() only for the output
 // path and CFF's operand storage.
 
 #include <array>
@@ -173,6 +173,10 @@ private:
     bool m_cmapSymbol = false;
     std::uint32_t m_cmapVariations = 0;
     std::uint32_t m_cmapVariationsEnd = 0;
+    // The glyphs of U+0000..U+00FF, looked up once at load: most text is
+    // there, and the cmap's search is the slow part of mapping it.
+    std::array<GlyphId, 256> m_latin1{};
+    [[nodiscard]] GlyphId lookupGlyph(char32_t c) const noexcept;
     // hmtx
     std::uint32_t m_hmtx = 0;
     std::uint32_t m_hmtxEnd = 0;
