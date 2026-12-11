@@ -97,6 +97,32 @@ std::uint8_t paeth(int a, int b, int c) noexcept {
     return static_cast<std::uint8_t>(pb <= pc ? b : c);
 }
 
+// paeth() without branches (the same choice: a, then b, then c on ties).
+inline unsigned paethFast(unsigned a, unsigned b, unsigned c) noexcept {
+    const int pa = std::abs(static_cast<int>(b) - static_cast<int>(c));     // |p - a|
+    const int pb = std::abs(static_cast<int>(a) - static_cast<int>(c));     // |p - b|
+    const int pc = std::abs(static_cast<int>(a + b) - static_cast<int>(2 * c)); // |p - c|
+    const unsigned bc = pb <= pc ? b : c;
+    return pa <= pb && pa <= pc ? a : bc;
+}
+
+// Average and Paeth for every byte after the first pixel of a row that has
+// one above (Bpp: bytes per pixel, 0 for `bpp`): each channel's chain on its
+// own, so the pixel's channels go side by side.
+template <std::size_t Bpp>
+void unfilterRest(unsigned type, std::uint8_t *row, const std::uint8_t *prev, std::size_t n, std::size_t bpp) noexcept {
+    const std::size_t step = Bpp != 0 ? Bpp : bpp;
+    if (type == 3) {
+        for (std::size_t i = step; i < n; ++i) {
+            row[i] = static_cast<std::uint8_t>(row[i] + ((static_cast<unsigned>(row[i - step]) + prev[i]) >> 1));
+        }
+    } else {
+        for (std::size_t i = step; i < n; ++i) {
+            row[i] = static_cast<std::uint8_t>(row[i] + paethFast(row[i - step], prev[i], prev[i - step]));
+        }
+    }
+}
+
 // Reverses one row's filter in place. `prev` is the previous unfiltered row
 // of the same pass, or null for the first.
 bool unfilter(unsigned type, std::uint8_t *row, const std::uint8_t *prev, std::size_t n, std::size_t bpp) noexcept {
@@ -115,18 +141,24 @@ bool unfilter(unsigned type, std::uint8_t *row, const std::uint8_t *prev, std::s
         }
         return true;
     case 3:
-        for (std::size_t i = 0; i < n; ++i) {
-            const unsigned left = i >= bpp ? row[i - bpp] : 0u;
-            const unsigned up = prev != nullptr ? prev[i] : 0u;
-            row[i] = static_cast<std::uint8_t>(row[i] + ((left + up) >> 1));
-        }
-        return true;
     case 4:
-        for (std::size_t i = 0; i < n; ++i) {
-            const int left = i >= bpp ? row[i - bpp] : 0;
-            const int up = prev != nullptr ? prev[i] : 0;
-            const int upLeft = (i >= bpp && prev != nullptr) ? prev[i - bpp] : 0;
-            row[i] = static_cast<std::uint8_t>(row[i] + paeth(left, up, upLeft));
+        if (prev == nullptr) {
+            // Nothing above: Average adds half the left byte, Paeth the
+            // left byte (the first pixel: nothing).
+            for (std::size_t i = bpp; i < n; ++i) {
+                row[i] = static_cast<std::uint8_t>(row[i] + (type == 3 ? row[i - bpp] >> 1 : row[i - bpp]));
+            }
+            return true;
+        }
+        // The first pixel: nothing to the left (Average adds half the byte
+        // above, Paeth the byte above).
+        for (std::size_t i = 0; i < std::min(bpp, n); ++i) {
+            row[i] = static_cast<std::uint8_t>(row[i] + (type == 3 ? prev[i] >> 1 : prev[i]));
+        }
+        switch (bpp) {
+        case 3: unfilterRest<3>(type, row, prev, n, bpp); break;
+        case 4: unfilterRest<4>(type, row, prev, n, bpp); break;
+        default: unfilterRest<0>(type, row, prev, n, bpp); break;
         }
         return true;
     default: return false;
@@ -160,6 +192,20 @@ std::uint8_t to8(unsigned v, unsigned depth) noexcept {
 void convertRow(const Header &h, const std::uint8_t *src, std::uint32_t width, std::uint8_t *out,
                 const std::vector<std::array<std::uint8_t, 4>> &palette, const Transparency &trns) {
     const unsigned d = h.depth;
+    // 8-bit colour, the common case: no per-pixel decisions.
+    if (d == 8 && h.colorType == 6) {
+        std::memcpy(out, src, std::size_t{width} * 4);
+        return;
+    }
+    if (d == 8 && h.colorType == 2 && !trns.present) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            out[x * 4] = src[x * 3];
+            out[x * 4 + 1] = src[x * 3 + 1];
+            out[x * 4 + 2] = src[x * 3 + 2];
+            out[x * 4 + 3] = 255;
+        }
+        return;
+    }
     for (std::uint32_t x = 0; x < width; ++x, out += 4) {
         switch (h.colorType) {
         case 0: {

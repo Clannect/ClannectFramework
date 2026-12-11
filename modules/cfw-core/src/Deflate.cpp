@@ -80,6 +80,9 @@ public:
         return v;
     }
     [[nodiscard]] std::uint64_t buffered() const noexcept { return m_bits; }
+    // Whether n more input bytes are unread (refill() then reads them whole
+    // and every bit it buffers is real input).
+    [[nodiscard]] bool hasBytes(std::size_t n) const noexcept { return m_size >= n && m_pos <= m_size - n; }
     [[nodiscard]] unsigned count() const noexcept { return m_count; }
 
     // Bytes consumed so far, rounded up to a whole byte.
@@ -116,7 +119,7 @@ private:
 // "puff" reference decoder).
 class Huffman {
 public:
-    static constexpr unsigned kFastBits = 10;
+    static constexpr unsigned kFastBits = 11;
 
     // Builds from code lengths (0 = unused). Rejects over-subscribed codes
     // and incomplete ones, except a single code of length 1, which the RFC
@@ -183,6 +186,10 @@ public:
         }
         return true;
     }
+
+    // The table entry for the next kFastBits bits: symbol << 4 | code
+    // length, or 0 for a longer (or invalid) code, which decode() resolves.
+    [[nodiscard]] std::uint16_t fastEntry(std::uint32_t bits) const noexcept { return m_fast[bits]; }
 
     // The next symbol, or -1 for a code the table does not contain.
     [[nodiscard]] int decode(BitReader &in) const noexcept {
@@ -360,6 +367,56 @@ Result<void> readDynamicTables(BitReader &in, Huffman &literals, Huffman &distan
 
 Result<void> inflateBlock(BitReader &in, Output &out, const Huffman &literals, const Huffman &distances) {
     for (;;) {
+        // The fast loop: while the input has 16 bytes left and the output
+        // room for a whole match (and copyBack's 8-byte overrun), one refill
+        // a symbol covers its code (at most 11 bits here), length bits (5),
+        // a distance code (11, or decode() refills) and its bits (13): no
+        // overrun or limit checks.
+        while (in.hasBytes(16) && out.room() >= 258 + 16) {
+            in.refill();
+            const std::uint16_t entry = literals.fastEntry(in.peek(Huffman::kFastBits));
+            if (entry == 0) {
+                break; // a long code: the careful path below
+            }
+            in.drop(entry & 15u);
+            const unsigned sym = entry >> 4;
+            if (sym < 256) {
+                out.put(static_cast<std::uint8_t>(sym));
+                continue;
+            }
+            if (sym == 256) {
+                return success();
+            }
+            const std::size_t lengthCode = sym - 257;
+            if (lengthCode >= kLengthBase.size()) {
+                return corrupt("invalid length symbol");
+            }
+            const unsigned lengthBits = kLengthExtra[lengthCode];
+            const std::size_t length = kLengthBase[lengthCode] + in.peek(lengthBits);
+            in.drop(lengthBits);
+            int distanceSym;
+            if (const std::uint16_t d = distances.fastEntry(in.peek(Huffman::kFastBits)); d != 0) {
+                in.drop(d & 15u);
+                distanceSym = d >> 4;
+            } else {
+                distanceSym = distances.decode(in);
+                if (in.overrun()) {
+                    return corrupt("truncated stream");
+                }
+            }
+            if (distanceSym < 0 || static_cast<std::size_t>(distanceSym) >= kDistBase.size()) {
+                return corrupt("invalid distance symbol");
+            }
+            const auto dcode = static_cast<std::size_t>(distanceSym);
+            const std::size_t distance = kDistBase[dcode] + in.bits(kDistExtra[dcode]);
+            if (in.overrun()) {
+                return corrupt("truncated stream");
+            }
+            if (distance > out.size()) {
+                return corrupt("distance too far back");
+            }
+            out.copyBack(distance, length);
+        }
         const int sym = literals.decode(in);
         if (in.overrun()) {
             return corrupt("truncated stream");
@@ -639,26 +696,37 @@ struct Token {
     std::uint16_t value;  // the literal byte, or the distance
 };
 
+// How hard each level looks for matches (the trade-offs zlib's levels make):
+// a match this long cuts the search for the next to a quarter (good); one
+// this long is taken without looking one byte on (lazy; with no lazy
+// matching, the longest match whose bytes are all hashed); one this long
+// ends the search (nice); and at most this many earlier places are tried
+// (chain).
 struct LevelParams {
-    int maxChain;
+    std::size_t goodLength;
+    std::size_t lazyLength;
     std::size_t niceLength;
+    int maxChain;
     bool lazy;
 };
 
 LevelParams paramsFor(int level) {
     switch (level) {
-    case 1: return {4, 8, false};
-    case 2: return {8, 16, false};
-    case 3: return {32, 32, false};
-    case 4: return {16, 32, true};
-    case 5: return {32, 64, true};
-    case 6: return {128, 128, true};
-    case 7: return {256, 128, true};
-    case 8: return {1024, 258, true};
-    default: return {4096, 258, true};
+    case 1: return {4, 4, 8, 4, false};
+    case 2: return {4, 5, 16, 8, false};
+    case 3: return {4, 6, 32, 32, false};
+    case 4: return {4, 4, 16, 16, true};
+    case 5: return {8, 16, 32, 32, true};
+    case 6: return {8, 16, 128, 128, true};
+    case 7: return {8, 32, 128, 256, true};
+    case 8: return {32, 128, 258, 1024, true};
+    default: return {32, 258, 258, 4096, true};
     }
 }
 
+// Places in the window as `Index` (32 bits when the input allows: half the
+// memory to walk), -1 for none.
+template <class Index>
 class Encoder {
 public:
     Encoder(Span<const std::byte> input, int level, std::vector<std::byte> &out)
@@ -667,30 +735,59 @@ public:
 
     void run() {
         m_head.assign(kHashSize, -1);
-        m_prev.assign(kWindow, -1);
+        m_prev.assign(kWindow, 0);
         m_tokens.reserve(kMaxTokens);
-        std::size_t pos = 0;
         std::size_t blockStart = 0;
-        while (pos < m_n) {
-            Match best = findMatch(pos);
-            if (m_params.lazy && best.length >= 3 && best.length < m_params.niceLength && pos + 1 < m_n) {
-                const Match next = findMatch(pos + 1);
-                if (next.length > best.length) {
-                    addLiteral(pos);
-                    ++pos;
-                    best = next;
-                }
-            }
-            if (best.length >= 3) {
-                addMatch(best);
-                pos += best.length;
-            } else {
-                addLiteral(pos);
-                ++pos;
-            }
+        const auto full = [&](std::size_t pos) {
             if (m_tokens.size() >= kMaxTokens) {
                 flushBlock(blockStart, pos, false);
                 blockStart = pos;
+            }
+        };
+        if (!m_params.lazy) {
+            // Each place's match taken as found.
+            std::size_t pos = 0;
+            while (pos < m_n) {
+                const Match m = findMatch(pos, 0);
+                if (m.length >= 3) {
+                    addMatch(m);
+                    pos += m.length;
+                } else {
+                    addLiteral(pos);
+                    ++pos;
+                }
+                full(pos);
+            }
+        } else {
+            // Lazy: the match at each place is kept only if the next place's
+            // is no longer (found once, and searched only for something
+            // longer); a long enough match is taken without looking on.
+            Match previous;          // the match found at pos - 1
+            bool pending = false;    // whether pos - 1's byte is still to be coded
+            std::size_t pos = 0;
+            while (pos < m_n) {
+                Match current;
+                if (previous.length < m_params.lazyLength) {
+                    current = findMatch(pos, previous.length);
+                }
+                if (previous.length >= 3 && current.length <= previous.length) {
+                    addMatch(previous); // starts at pos - 1
+                    pos = pos - 1 + previous.length;
+                    previous = {};
+                    pending = false;
+                    full(pos);
+                    continue;
+                }
+                if (pending) {
+                    addLiteral(pos - 1);
+                    full(pos);
+                }
+                previous = current;
+                pending = true;
+                ++pos;
+            }
+            if (pending) {
+                addLiteral(m_n - 1);
             }
         }
         flushBlock(blockStart, m_n, true);
@@ -698,7 +795,7 @@ public:
     }
 
 private:
-    static constexpr std::size_t kHashBits = 15;
+    static constexpr std::size_t kHashBits = 16;
     static constexpr std::size_t kHashSize = std::size_t{1} << kHashBits;
     static constexpr std::size_t kMaxTokens = 1u << 15;
 
@@ -707,57 +804,101 @@ private:
         std::size_t distance = 0;
     };
 
-    [[nodiscard]] std::size_t hashAt(std::size_t i) const noexcept {
-        const std::uint32_t v = static_cast<std::uint32_t>(m_in[i]) << 16 | static_cast<std::uint32_t>(m_in[i + 1]) << 8 |
-                                m_in[i + 2];
-        return (v * 2654435761u) >> (32 - kHashBits);
+    // The first four bytes at i (as one word: only equality matters).
+    [[nodiscard]] std::uint32_t wordAt(std::size_t i) const noexcept {
+        std::uint32_t v;
+        std::memcpy(&v, m_in + i, 4);
+        return v;
     }
+    // Places are chained by their first four bytes: chains of places that
+    // can only match in three are not walked (zlib-ng's choice too).
+    [[nodiscard]] std::size_t hashAt(std::size_t i) const noexcept { return (wordAt(i) * 2654435761u) >> (32 - kHashBits); }
 
     void insertUpTo(std::size_t p) {
-        for (; m_inserted < p; ++m_inserted) {
-            if (m_inserted + 2 >= m_n) {
-                continue;
-            }
+        const std::size_t end = std::min(p, m_n >= 3 ? m_n - 3 : 0); // places with four bytes
+        for (; m_inserted < end; ++m_inserted) {
             const std::size_t h = hashAt(m_inserted);
-            m_prev[m_inserted % kWindow] = m_head[h];
-            m_head[h] = static_cast<std::int64_t>(m_inserted);
+            const Index head = m_head[h];
+            const std::size_t back = head < 0 ? 0 : m_inserted - static_cast<std::size_t>(head);
+            m_prev[m_inserted % kWindow] = static_cast<std::uint16_t>(back > kWindow ? 0 : back); // 0: none
+            m_head[h] = static_cast<Index>(m_inserted);
         }
+        m_inserted = std::max(m_inserted, p);
     }
 
-    Match findMatch(std::size_t p) {
+    // How many bytes from a and b match, up to `limit`.
+    static std::size_t matchLength(const std::uint8_t *a, const std::uint8_t *b, std::size_t limit) noexcept {
+        std::size_t len = 0;
+        if constexpr (std::endian::native == std::endian::little) {
+            // Eight at a time: the first differing byte is the lowest set
+            // bit of the difference.
+            while (len + 8 <= limit) {
+                std::uint64_t x, y;
+                std::memcpy(&x, a + len, 8);
+                std::memcpy(&y, b + len, 8);
+                if (x != y) {
+                    return len + static_cast<std::size_t>(std::countr_zero(x ^ y)) / 8;
+                }
+                len += 8;
+            }
+        }
+        while (len < limit && a[len] == b[len]) {
+            ++len;
+        }
+        return len;
+    }
+
+    // The longest match at p longer than `atLeast` (0 for none found).
+    Match findMatch(std::size_t p, std::size_t atLeast) {
         insertUpTo(p);
         Match best;
-        if (p + 2 >= m_n) {
-            return best;
+        best.length = atLeast;
+        if (p + 3 >= m_n) {
+            return {};
         }
         const std::size_t maxLength = std::min<std::size_t>(258, m_n - p);
-        std::int64_t candidate = m_head[hashAt(p)];
+        const std::size_t nice = std::min(m_params.niceLength, maxLength);
+        if (best.length >= maxLength) {
+            return {};
+        }
+        Index candidate = m_head[hashAt(p)];
         int chain = m_params.maxChain;
-        while (candidate >= 0 && chain-- > 0) {
-            const auto c = static_cast<std::size_t>(candidate);
+        if (atLeast >= m_params.goodLength) {
+            chain >>= 2; // already a good match: a shorter search for a better one
+        }
+        if (candidate < 0) {
+            return {};
+        }
+        const std::uint8_t *here = m_in + p;
+        const std::uint32_t start = wordAt(p);
+        // Only a longer match matters: its first four bytes and the four up
+        // to the byte past the best so far must match first.
+        std::size_t endAt = best.length >= 4 ? best.length - 3 : 0;
+        std::uint32_t end = wordAt(p + endAt);
+        auto c = static_cast<std::size_t>(candidate);
+        while (chain-- > 0) {
             if (p - c > kWindow) {
                 break;
             }
-            if (m_in[c + best.length] == m_in[p + best.length] && m_in[c] == m_in[p]) {
-                std::size_t len = 0;
-                while (len < maxLength && m_in[c + len] == m_in[p + len]) {
-                    ++len;
-                }
+            if (wordAt(c + endAt) == end && wordAt(c) == start) {
+                const std::size_t len = 4 + matchLength(m_in + c + 4, here + 4, maxLength - 4);
                 if (len > best.length) {
                     best = {len, p - c};
-                    if (len >= m_params.niceLength || len == maxLength) {
+                    if (len >= nice) {
                         break;
                     }
+                    endAt = best.length - 3;
+                    end = wordAt(p + endAt);
                 }
             }
-            const std::int64_t next = m_prev[c % kWindow];
-            if (next >= candidate) {
+            const std::size_t back = m_prev[c % kWindow];
+            if (back == 0 || back > c) {
                 break;
             }
-            candidate = next;
+            c -= back;
         }
-        if (best.length < 3 || (best.length == 3 && best.distance > 4096)) {
-            return {}; // a far 3-byte match costs more than three literals
+        if (best.length <= atLeast || best.length < 3 || (best.length == 3 && best.distance > 4096)) {
+            return {}; // none longer (a far 3-byte match costs more than three literals)
         }
         return best;
     }
@@ -935,8 +1076,8 @@ private:
     std::size_t m_n;
     LevelParams m_params;
     BitWriter m_writer;
-    std::vector<std::int64_t> m_head;
-    std::vector<std::int64_t> m_prev;
+    std::vector<Index> m_head;            // the last place with each hash
+    std::vector<std::uint16_t> m_prev;    // how far back the place before it with the same hash is (0: none)
     std::size_t m_inserted = 0;
     std::vector<Token> m_tokens;
     std::array<std::uint32_t, 286> m_literalFreq{};
@@ -962,8 +1103,13 @@ void deflateInto(Span<const std::byte> data, CompressOptions options, std::vecto
         } while (start < data.size());
         return;
     }
-    Encoder encoder(data, level, out);
-    encoder.run();
+    if (data.size() < (std::size_t{1} << 31)) {
+        Encoder<std::int32_t> encoder(data, level, out);
+        encoder.run();
+    } else {
+        Encoder<std::int64_t> encoder(data, level, out);
+        encoder.run();
+    }
 }
 
 } // namespace

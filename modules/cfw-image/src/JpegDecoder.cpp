@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <new>
 #include <string>
+#include <vector>
 
 #include "JpegTables.h"
 #include "cfw/image/Jpeg.h"
@@ -195,6 +197,28 @@ public:
 
 private:
     void fill() {
+        // Callers take at most 16 bits at a time: refilled only below 32
+        // (to 57 or more), not after every code.
+        if (m_count > 32) {
+            return;
+        }
+        // Eight bytes at once when none is 0xFF (no stuffing, no marker):
+        // whole bytes fill the buffer to 56 or more bits, and the part of
+        // the next byte that also lands below them is the same bits the
+        // next fill ORs in.
+        if (!m_atMarker && m_size >= 8 && m_pos <= m_size - 8) {
+            std::uint64_t word = 0;
+            for (std::size_t i = 0; i < 8; ++i) { // big-endian (one load and a byte swap)
+                word = word << 8 | m_data[m_pos + i];
+            }
+            const std::uint64_t inverted = ~word; // 0xFF bytes become zero
+            if (((inverted - 0x0101010101010101u) & ~inverted & 0x8080808080808080u) == 0) {
+                m_bits |= word >> m_count;
+                m_pos += (63 - m_count) >> 3;
+                m_count |= 56;
+                return;
+            }
+        }
         while (m_count <= 56) {
             std::uint64_t byte = 0;
             if (!m_atMarker && m_pos < m_size) {
@@ -852,18 +876,15 @@ void upsampleRow(const Component &c, const std::uint8_t *plane, std::size_t y, s
     const std::size_t dw = c.width;
     if (rh == 2 && rv == 1 && dw > 2) {
         const std::uint8_t *in = rowAt(y);
-        std::uint8_t *o = dst;
-        int v = in[0];
-        *o++ = static_cast<std::uint8_t>(v);
-        *o++ = static_cast<std::uint8_t>((v * 3 + in[1] + 2) >> 2);
-        for (std::size_t x = 1; x + 1 < dw; ++x) {
-            v = in[x] * 3;
-            *o++ = static_cast<std::uint8_t>((v + in[x - 1] + 1) >> 2);
-            *o++ = static_cast<std::uint8_t>((v + in[x + 1] + 2) >> 2);
+        dst[0] = in[0];
+        dst[1] = static_cast<std::uint8_t>((in[0] * 3 + in[1] + 2) >> 2);
+        for (std::size_t x = 1; x + 1 < dw; ++x) { // indexed, not chained: it vectorises
+            const int v = in[x] * 3;
+            dst[2 * x] = static_cast<std::uint8_t>((v + in[x - 1] + 1) >> 2);
+            dst[2 * x + 1] = static_cast<std::uint8_t>((v + in[x + 1] + 2) >> 2);
         }
-        v = in[dw - 1];
-        *o++ = static_cast<std::uint8_t>((v * 3 + in[dw - 2] + 1) >> 2);
-        *o = static_cast<std::uint8_t>(v);
+        dst[2 * dw - 2] = static_cast<std::uint8_t>((in[dw - 1] * 3 + in[dw - 2] + 1) >> 2);
+        dst[2 * dw - 1] = in[dw - 1];
         return;
     }
     if (rh == 1 && rv == 2) {
@@ -882,22 +903,23 @@ void upsampleRow(const Component &c, const std::uint8_t *plane, std::size_t y, s
         const bool lower = (y & 1) != 0;
         const std::uint8_t *in0 = rowAt(inRow);
         const std::uint8_t *in1 = lower ? rowAt(inRow + 1) : rowAt(inRow == 0 ? 0 : inRow - 1);
-        std::uint8_t *o = dst;
-        int thisSum = in0[0] * 3 + in1[0];
-        int nextSum = in0[1] * 3 + in1[1];
-        *o++ = static_cast<std::uint8_t>((thisSum * 4 + 8) >> 4);
-        *o++ = static_cast<std::uint8_t>((thisSum * 3 + nextSum + 7) >> 4);
-        int lastSum = thisSum;
-        thisSum = nextSum;
-        for (std::size_t x = 2; x < dw; ++x) {
-            nextSum = in0[x] * 3 + in1[x];
-            *o++ = static_cast<std::uint8_t>((thisSum * 3 + lastSum + 8) >> 4);
-            *o++ = static_cast<std::uint8_t>((thisSum * 3 + nextSum + 7) >> 4);
-            lastSum = thisSum;
-            thisSum = nextSum;
+        // The vertical sums first, then each output from its column's sum
+        // and a neighbour's (two passes, each vectorising).
+        thread_local std::vector<std::uint16_t> sums;
+        sums.resize(dw);
+        std::uint16_t *cs = sums.data();
+        for (std::size_t x = 0; x < dw; ++x) {
+            cs[x] = static_cast<std::uint16_t>(in0[x] * 3 + in1[x]);
         }
-        *o++ = static_cast<std::uint8_t>((thisSum * 3 + lastSum + 8) >> 4);
-        *o = static_cast<std::uint8_t>((thisSum * 4 + 7) >> 4);
+        dst[0] = static_cast<std::uint8_t>((cs[0] * 4 + 8) >> 4);
+        dst[1] = static_cast<std::uint8_t>((cs[0] * 3 + cs[1] + 7) >> 4);
+        for (std::size_t x = 1; x + 1 < dw; ++x) {
+            const int v = cs[x] * 3;
+            dst[2 * x] = static_cast<std::uint8_t>((v + cs[x - 1] + 8) >> 4);
+            dst[2 * x + 1] = static_cast<std::uint8_t>((v + cs[x + 1] + 7) >> 4);
+        }
+        dst[2 * dw - 2] = static_cast<std::uint8_t>((cs[dw - 1] * 3 + cs[dw - 2] + 8) >> 4);
+        dst[2 * dw - 1] = static_cast<std::uint8_t>((cs[dw - 1] * 4 + 7) >> 4);
         return;
     }
     // Any other integer ratio: replicate (libjpeg's int_upsample, and the
@@ -952,6 +974,28 @@ void yccToRgbRow(const YccTables &t, const ClampTable &clamp, const std::uint8_t
         out[0] = clamp(yy + t.crR[cr[i]]);
         out[1] = clamp(yy + ((t.cbG[cb[i]] + t.crG[cr[i]]) >> 16));
         out[2] = clamp(yy + t.cbB[cb[i]]);
+    }
+}
+
+// yccToRgbRow into RGBA (alpha 255), with the tables' arithmetic in place
+// of their lookups: the same integers, each constant's whole multiples of
+// 2^16 taken out exactly (91881 = 2^16 + 26345, 116130 = 2^17 - 14942,
+// -46802 = -2^16 + 18734) so every product is of 16-bit numbers and every
+// sum fits 16 bits: the loop vectorises well.
+void yccToRgbaRow(const std::uint8_t *y, const std::uint8_t *cb, const std::uint8_t *cr, std::size_t n,
+                  std::uint8_t *out) noexcept {
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto yy = static_cast<std::int16_t>(y[i]);
+        const auto xb = static_cast<std::int16_t>(cb[i] - 128);
+        const auto xr = static_cast<std::int16_t>(cr[i] - 128);
+        const auto tr = static_cast<std::int16_t>((xr * 26345 + 32768) >> 16);
+        const auto tb = static_cast<std::int16_t>((xb * -14942 + 32768) >> 16);
+        const auto tg = static_cast<std::int16_t>((xb * -22554 + xr * 18734 + 32768) >> 16);
+        const auto clamp8 = [](int v) { return static_cast<std::uint8_t>(std::clamp(v, 0, 255)); };
+        out[i * 4] = clamp8(yy + xr + tr);
+        out[i * 4 + 1] = clamp8(yy - xr + tg);
+        out[i * 4 + 2] = clamp8(yy + 2 * xb + tb);
+        out[i * 4 + 3] = 255;
     }
 }
 
@@ -1040,10 +1084,7 @@ Result<Image> Decoder::finish() {
             }
             break;
         case ColorSpace::YCbCr:
-            yccToRgbRow(tables, clamp, rows[0], rows[1], rows[2], width, out, 4);
-            for (std::size_t x = 0; x < width; ++x) {
-                out[x * 4 + 3] = 255;
-            }
+            yccToRgbaRow(rows[0], rows[1], rows[2], width, out);
             break;
         case ColorSpace::Cmyk:
         case ColorSpace::Ycck:

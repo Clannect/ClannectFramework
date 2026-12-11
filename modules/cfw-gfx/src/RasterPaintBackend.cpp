@@ -1,8 +1,12 @@
 #include "cfw/gfx/RasterPaintBackend.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 #include "cfw/image/Image.h"
 
@@ -10,6 +14,12 @@
 #include <emmintrin.h>
 #define CFW_GFX_STREAM_FILL 1
 #define CFW_GFX_SSE2 1
+#endif
+// AVX2 (eight pixels at a time) where the CPU has it, chosen at run time:
+// GCC and Clang on x86-64 only.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define CFW_GFX_AVX2 1
 #endif
 
 namespace cfw {
@@ -199,6 +209,195 @@ inline void bilinearTwo(const std::uint32_t ta[4], std::uint32_t fxa, std::uint3
     lo = _mm_srli_epi32(_mm_add_epi32(lo, half), 16);
     hi = _mm_srli_epi32(_mm_add_epi32(hi, half), 16);
     _mm_storel_epi64(reinterpret_cast<__m128i *>(out), _mm_packus_epi16(_mm_packs_epi32(lo, hi), _mm_setzero_si128()));
+}
+#endif
+
+#ifdef CFW_GFX_AVX2
+bool hasAvx2() noexcept {
+    static const bool yes = [] {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") != 0;
+    }();
+    return yes;
+}
+
+// mul255x8 in sixteen lanes.
+__attribute__((target("avx2"))) inline __m256i mul255x16(__m256i x, __m256i y) {
+    const __m256i t = _mm256_add_epi16(_mm256_mullo_epi16(x, y), _mm256_set1_epi16(128));
+    return _mm256_srli_epi16(_mm256_add_epi16(t, _mm256_srli_epi16(t, 8)), 8);
+}
+
+// texelPair's premultiplication, four pixels in 16-bit lanes.
+__attribute__((target("avx2"))) inline __m256i premultiplyFour(__m256i v) {
+    __m256i alpha = _mm256_shufflelo_epi16(v, _MM_SHUFFLE(3, 3, 3, 3));
+    alpha = _mm256_shufflehi_epi16(alpha, _MM_SHUFFLE(3, 3, 3, 3));
+    const __m256i alphaLanes = _mm256_set_epi16(-1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0);
+    alpha = _mm256_blendv_epi8(alpha, _mm256_set1_epi16(255), alphaLanes);
+    return mul255x16(v, alpha);
+}
+
+// bilinearTwo's arithmetic for four pixels in 16-bit lanes (fx, fy: each
+// pixel's weight in its four lanes): the four results, still 16-bit.
+__attribute__((target("avx2"))) inline __m256i bilinearFour(__m256i p00, __m256i p10, __m256i p01, __m256i p11, __m256i fx,
+                                                            __m256i fy) {
+    const __m256i ifx = _mm256_sub_epi16(_mm256_set1_epi16(256), fx);
+    const __m256i top = _mm256_add_epi16(_mm256_mullo_epi16(p00, ifx), _mm256_mullo_epi16(p10, fx));
+    const __m256i bottom = _mm256_add_epi16(_mm256_mullo_epi16(p01, ifx), _mm256_mullo_epi16(p11, fx));
+    const __m256i ify = _mm256_sub_epi16(_mm256_set1_epi16(256), fy);
+    const __m256i tl = _mm256_mullo_epi16(top, ify), th = _mm256_mulhi_epu16(top, ify);
+    const __m256i bl = _mm256_mullo_epi16(bottom, fy), bh = _mm256_mulhi_epu16(bottom, fy);
+    const __m256i half = _mm256_set1_epi32(32768);
+    __m256i lo = _mm256_add_epi32(_mm256_unpacklo_epi16(tl, th), _mm256_unpacklo_epi16(bl, bh));
+    __m256i hi = _mm256_add_epi32(_mm256_unpackhi_epi16(tl, th), _mm256_unpackhi_epi16(bl, bh));
+    lo = _mm256_srli_epi32(_mm256_add_epi32(lo, half), 16);
+    hi = _mm256_srli_epi32(_mm256_add_epi32(hi, half), 16);
+    return _mm256_packs_epi32(lo, hi);
+}
+
+// Eight bilinear samples (bilinearTwo's arithmetic): texels p00, p10, p01,
+// p11 of each pixel (RGBA words), weights fx and fy (0..255, one per 32-bit
+// lane). Writes 32 bytes.
+__attribute__((target("avx2"))) inline void bilinearEight(__m256i g00, __m256i g10, __m256i g01, __m256i g11, __m256i fx,
+                                                          __m256i fy, bool straight, std::uint8_t *out) {
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i alphaMask = _mm256_set1_epi32(static_cast<int>(0xff000000u));
+    // Opaque texels premultiply to themselves: skipped.
+    const __m256i alphas = _mm256_and_si256(_mm256_and_si256(_mm256_and_si256(g00, g10), _mm256_and_si256(g01, g11)), alphaMask);
+    const bool premultiply = straight && _mm256_movemask_epi8(_mm256_cmpeq_epi32(alphas, alphaMask)) != -1;
+    // Each pixel's weights in both halves of its 32-bit lane.
+    const __m256i fxw = _mm256_or_si256(fx, _mm256_slli_epi32(fx, 16));
+    const __m256i fyw = _mm256_or_si256(fy, _mm256_slli_epi32(fy, 16));
+    // Pixels 0, 1, 4, 5 (low) and 2, 3, 6, 7 (high), as the unpacks give them.
+    __m256i lo00 = _mm256_unpacklo_epi8(g00, zero), lo10 = _mm256_unpacklo_epi8(g10, zero);
+    __m256i lo01 = _mm256_unpacklo_epi8(g01, zero), lo11 = _mm256_unpacklo_epi8(g11, zero);
+    __m256i hi00 = _mm256_unpackhi_epi8(g00, zero), hi10 = _mm256_unpackhi_epi8(g10, zero);
+    __m256i hi01 = _mm256_unpackhi_epi8(g01, zero), hi11 = _mm256_unpackhi_epi8(g11, zero);
+    if (premultiply) {
+        lo00 = premultiplyFour(lo00);
+        lo10 = premultiplyFour(lo10);
+        lo01 = premultiplyFour(lo01);
+        lo11 = premultiplyFour(lo11);
+        hi00 = premultiplyFour(hi00);
+        hi10 = premultiplyFour(hi10);
+        hi01 = premultiplyFour(hi01);
+        hi11 = premultiplyFour(hi11);
+    }
+    const __m256i low = bilinearFour(lo00, lo10, lo01, lo11, _mm256_unpacklo_epi32(fxw, fxw), _mm256_unpacklo_epi32(fyw, fyw));
+    const __m256i high = bilinearFour(hi00, hi10, hi01, hi11, _mm256_unpackhi_epi32(fxw, fxw), _mm256_unpackhi_epi32(fyw, fyw));
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(out), _mm256_packus_epi16(low, high));
+}
+
+// fetchImageRow's smooth loop, eight pixels at a time while every column is
+// one (columnA >= 0): rows a and b, the columns' texels and weights, the
+// rows' weight fy. Returns how many were done (a multiple of eight).
+__attribute__((target("avx2"))) int imageRowEightsAvx2(const std::uint8_t *rowA, const std::uint8_t *rowB, const int *columnA,
+                                                       const int *columnB, const std::uint32_t *weight, std::uint32_t fy,
+                                                       bool straight, int count, std::uint8_t *out) {
+    const __m256i fyv = _mm256_set1_epi32(static_cast<int>(fy));
+    const auto *a = reinterpret_cast<const int *>(rowA);
+    const auto *b = reinterpret_cast<const int *>(rowB);
+    int done = 0;
+    for (; done + 8 <= count; done += 8) {
+        const __m256i ca = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(columnA + done));
+        if (_mm256_movemask_ps(_mm256_castsi256_ps(ca)) != 0) {
+            break; // a column of none (negative): the scalar loop takes it
+        }
+        const __m256i cb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(columnB + done));
+        const __m256i fx = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(weight + done));
+        bilinearEight(_mm256_i32gather_epi32(a, ca, 4), _mm256_i32gather_epi32(a, cb, 4), _mm256_i32gather_epi32(b, ca, 4),
+                      _mm256_i32gather_epi32(b, cb, 4), fx, fyv, straight, out + static_cast<std::size_t>(done) * 4u);
+    }
+    return done;
+}
+
+// The integer part (floor, as fetch()'s) and the weight (0..255) of four
+// coordinates less a half.
+__attribute__((target("avx2"))) inline void splitFour(const double *p, __m128i &whole, __m128i &weight) {
+    const __m256d f = _mm256_sub_pd(_mm256_loadu_pd(p), _mm256_set1_pd(0.5));
+    __m128i i = _mm256_cvttpd_epi32(f);
+    const __m256i below = _mm256_castpd_si256(_mm256_cmp_pd(f, _mm256_cvtepi32_pd(i), _CMP_LT_OQ));
+    // The low half of each 64-bit mask: -1 where the cast rounded up.
+    const __m128i step = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(below, _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6)));
+    i = _mm_add_epi32(i, step);
+    whole = i;
+    weight = _mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_sub_pd(f, _mm256_cvtepi32_pd(i)), _mm256_set1_pd(256.0)));
+}
+
+// fetch()'s smooth transformed-image loop for whole runs of eight pixels
+// whose texels are all inside [x0, x1) x [y0, y1) (byte offsets fit in
+// 32 bits: the caller checks): u and v step by du and dv one pixel at a
+// time, as there, and are left after the last pixel done. Returns how many
+// were done (a multiple of eight; it stops at a run reaching outside).
+__attribute__((target("avx2"))) int imageEightsAvx2(const std::uint8_t *base, std::size_t stride, int x0, int y0, int x1,
+                                                    int y1, bool straight, double &u, double &v, double du, double dv,
+                                                    int count, std::uint8_t *out) {
+    // Inside: x0 <= ix <= x1 - 2 (ix + 1 < x1), likewise iy.
+    const __m256i lowX = _mm256_set1_epi32(x0), highX = _mm256_set1_epi32(x1 - 2);
+    const __m256i lowY = _mm256_set1_epi32(y0), highY = _mm256_set1_epi32(y1 - 2);
+    const __m256i rowBytes = _mm256_set1_epi32(static_cast<int>(stride));
+    const auto *b00 = reinterpret_cast<const int *>(base);
+    const auto *b10 = reinterpret_cast<const int *>(base + 4);
+    const auto *b01 = reinterpret_cast<const int *>(base + stride);
+    const auto *b11 = reinterpret_cast<const int *>(base + stride + 4);
+    int done = 0;
+    for (; done + 8 <= count; done += 8) {
+        double us[8], vs[8];
+        double a = u, b = v;
+        for (int j = 0; j < 8; ++j) {
+            us[j] = a;
+            vs[j] = b;
+            a += du;
+            b += dv;
+        }
+        __m128i ixLo, ixHi, fxLo, fxHi, iyLo, iyHi, fyLo, fyHi;
+        splitFour(us, ixLo, fxLo);
+        splitFour(us + 4, ixHi, fxHi);
+        splitFour(vs, iyLo, fyLo);
+        splitFour(vs + 4, iyHi, fyHi);
+        const __m256i ix = _mm256_set_m128i(ixHi, ixLo), iy = _mm256_set_m128i(iyHi, iyLo);
+        const __m256i outside = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpgt_epi32(ix, highX), _mm256_cmpgt_epi32(lowX, ix)),
+            _mm256_or_si256(_mm256_cmpgt_epi32(iy, highY), _mm256_cmpgt_epi32(lowY, iy)));
+        if (!_mm256_testz_si256(outside, outside)) {
+            break;
+        }
+        u = a;
+        v = b;
+        const __m256i offset = _mm256_add_epi32(_mm256_mullo_epi32(iy, rowBytes), _mm256_slli_epi32(ix, 2));
+        const __m256i g00 = _mm256_i32gather_epi32(b00, offset, 1);
+        const __m256i g10 = _mm256_i32gather_epi32(b10, offset, 1);
+        const __m256i g01 = _mm256_i32gather_epi32(b01, offset, 1);
+        const __m256i g11 = _mm256_i32gather_epi32(b11, offset, 1);
+        bilinearEight(g00, g10, g01, g11, _mm256_set_m128i(fxHi, fxLo), _mm256_set_m128i(fyHi, fyLo), straight,
+                      out + static_cast<std::size_t>(done) * 4u);
+    }
+    return done;
+}
+
+// fetch()'s padded radial gradient, four pixels at a time with the same
+// double arithmetic as its SSE2 loop (pixel i: q = p0 + i d). Returns how
+// many were done (a multiple of four).
+__attribute__((target("avx2"))) int radialFoursAvx2(const std::uint8_t *table, double pdx0, double pdy0, double du, double dv,
+                                                    double cdx, double cdy, double a, int count, std::uint8_t *out) {
+    const __m256d vcdx = _mm256_set1_pd(cdx), vcdy = _mm256_set1_pd(cdy), va = _mm256_set1_pd(a);
+    const __m256d zero = _mm256_setzero_pd(), top = _mm256_set1_pd(1023.0), half = _mm256_set1_pd(0.5);
+    const __m256d x0 = _mm256_set1_pd(pdx0), y0 = _mm256_set1_pd(pdy0), sx = _mm256_set1_pd(du), sy = _mm256_set1_pd(dv);
+    const auto *words = reinterpret_cast<const int *>(table);
+    int i = 0;
+    for (; i + 4 <= count; i += 4) {
+        const __m256d k = _mm256_set_pd(i + 3, i + 2, i + 1, i);
+        const __m256d qx = _mm256_add_pd(x0, _mm256_mul_pd(k, sx));
+        const __m256d qy = _mm256_add_pd(y0, _mm256_mul_pd(k, sy));
+        const __m256d b = _mm256_add_pd(_mm256_mul_pd(qx, vcdx), _mm256_mul_pd(qy, vcdy));
+        const __m256d c = _mm256_add_pd(_mm256_mul_pd(qx, qx), _mm256_mul_pd(qy, qy));
+        const __m256d disc = _mm256_max_pd(_mm256_sub_pd(_mm256_mul_pd(b, b), _mm256_mul_pd(va, c)), zero);
+        const __m256d t = _mm256_div_pd(_mm256_sub_pd(b, _mm256_sqrt_pd(disc)), va);
+        const __m256d at = _mm256_min_pd(_mm256_max_pd(_mm256_add_pd(_mm256_mul_pd(t, top), half), zero), top);
+        const __m128i index = _mm256_cvttpd_epi32(at);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(out + static_cast<std::size_t>(i) * 4u),
+                         _mm_i32gather_epi32(words, index, 4));
+    }
+    return i;
 }
 #endif
 
@@ -411,6 +610,126 @@ int wrap(int i, int begin, int period) noexcept {
     return begin + m;
 }
 
+// Jobs this large (pixels) are shared out between threads: below it, waking
+// them costs more than it saves.
+constexpr std::size_t kLargeJob = 256u * 1024u;
+
+// Whether a shape with these device bounds may cover a large job's pixels
+// inside the clip box.
+bool coversMuch(const RectF &bounds, const Recti &box) noexcept {
+    const auto clamped = [](float v, int lo, int hi) {
+        return std::isfinite(v) ? std::clamp(static_cast<double>(v), static_cast<double>(lo), static_cast<double>(hi))
+                                : static_cast<double>(lo);
+    };
+    const double w = clamped(bounds.right(), box.x, box.right()) - clamped(bounds.x, box.x, box.right());
+    const double h = clamped(bounds.bottom(), box.y, box.bottom()) - clamped(bounds.y, box.y, box.bottom());
+    return w > 0.0 && h > 0.0 && w * h >= static_cast<double>(kLargeJob);
+}
+
+// Up to four threads (this one and three workers, started on first use)
+// for large paint jobs, shared by every backend. One job at a time: a
+// second backend painting meanwhile does its job on its own thread.
+class PaintThreads {
+public:
+    using Fn = void (*)(void *context, unsigned part);
+
+    static PaintThreads &instance() {
+        static PaintThreads threads;
+        return threads;
+    }
+
+    // How many parts run at once.
+    unsigned lanes() const noexcept { return static_cast<unsigned>(m_workers.size()) + 1u; }
+
+    // fn(context, part) for every part in [0, parts), this thread taking
+    // its share; returns once all are done. False (nothing run) when another
+    // job holds the threads.
+    bool run(unsigned parts, Fn fn, void *context) {
+        std::unique_lock<std::mutex> busy(m_busy, std::try_to_lock);
+        if (!busy.owns_lock()) {
+            return false;
+        }
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            m_fn = fn;
+            m_context = context;
+            m_parts = parts;
+            m_next.store(0, std::memory_order_relaxed);
+            m_finished = 0;
+            ++m_generation;
+        }
+        m_wake.notify_all();
+        work();
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_done.wait(lock, [&] { return m_finished == m_workers.size(); });
+        return true;
+    }
+
+    PaintThreads(const PaintThreads &) = delete;
+    PaintThreads &operator=(const PaintThreads &) = delete;
+
+private:
+    PaintThreads() {
+        const unsigned cores = std::thread::hardware_concurrency();
+        const unsigned workers = std::min(cores, 4u) > 1u ? std::min(cores, 4u) - 1u : 0u;
+        for (unsigned i = 0; i < workers; ++i) {
+            try {
+                m_workers.emplace_back([this] { loop(); });
+            } catch (...) {
+                break; // fewer workers; this thread still does the rest
+            }
+        }
+    }
+
+    ~PaintThreads() {
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            m_stop = true;
+        }
+        m_wake.notify_all();
+        for (std::thread &t : m_workers) {
+            t.join();
+        }
+    }
+
+    void work() {
+        for (unsigned part; (part = m_next.fetch_add(1, std::memory_order_relaxed)) < m_parts;) {
+            m_fn(m_context, part);
+        }
+    }
+
+    void loop() {
+        std::uint64_t seen = 0;
+        std::unique_lock<std::mutex> lock(m_mutex);
+        for (;;) {
+            m_wake.wait(lock, [&] { return m_stop || m_generation != seen; });
+            if (m_stop) {
+                return;
+            }
+            seen = m_generation;
+            lock.unlock();
+            work();
+            lock.lock();
+            if (++m_finished == m_workers.size()) {
+                m_done.notify_one();
+            }
+        }
+    }
+
+    std::vector<std::thread> m_workers;
+    std::mutex m_busy; // held by the running job
+    std::mutex m_mutex;
+    std::condition_variable m_wake;
+    std::condition_variable m_done;
+    Fn m_fn = nullptr;
+    void *m_context = nullptr;
+    unsigned m_parts = 0;
+    std::atomic<unsigned> m_next{0};
+    std::size_t m_finished = 0;
+    std::uint64_t m_generation = 0;
+    bool m_stop = false;
+};
+
 } // namespace
 
 // What fetch() reads: a gradient or an image, mapped from device pixels.
@@ -447,9 +766,43 @@ RasterPaintBackend::RasterPaintBackend(Image &target) : m_target(target) {
     }
     m_width = static_cast<int>(m_target.width());
     m_height = static_cast<int>(m_target.height());
-    m_coverage.resize(static_cast<std::size_t>(m_width));
     m_full.assign(static_cast<std::size_t>(m_width), 255);
-    m_pixels.resize(static_cast<std::size_t>(m_width) * 4u);
+    ensureLanes(1);
+}
+
+void RasterPaintBackend::ensureLanes(std::size_t count) {
+    while (m_lanes.size() < count) {
+        Lane &lane = m_lanes.emplace_back();
+        lane.coverage.resize(static_cast<std::size_t>(m_width));
+        lane.pixels.resize(static_cast<std::size_t>(m_width) * 4u);
+    }
+}
+
+template <class Body>
+void RasterPaintBackend::forRows(int y0, int y1, std::size_t pixels, Body &&body) {
+    if (pixels >= kLargeJob && y1 - y0 >= 16) {
+        PaintThreads &threads = PaintThreads::instance();
+        const unsigned parts = threads.lanes();
+        if (parts > 1) {
+            ensureLanes(parts);
+            struct Job {
+                RasterPaintBackend *self;
+                Body *body;
+                int y0, rows;
+                unsigned parts;
+            } job{this, &body, y0, y1 - y0, parts};
+            const auto band = [](void *context, unsigned part) {
+                Job &j = *static_cast<Job *>(context);
+                const int first = j.y0 + static_cast<int>(static_cast<long long>(j.rows) * part / j.parts);
+                const int end = j.y0 + static_cast<int>(static_cast<long long>(j.rows) * (part + 1) / j.parts);
+                (*j.body)(first, end, j.self->m_lanes[part]);
+            };
+            if (threads.run(parts, band, &job)) {
+                return;
+            }
+        }
+    }
+    body(y0, y1, m_lanes[0]);
 }
 
 Vec2i RasterPaintBackend::size() const noexcept { return {m_width, m_height}; }
@@ -575,9 +928,10 @@ void RasterPaintBackend::fillPath(const PainterPath &path, const Transform2D &tr
             const int x1 = std::min(static_cast<int>(r.right()), box.right());
             const int y0 = std::max(static_cast<int>(r.y), box.y);
             const int y1 = std::min(static_cast<int>(r.bottom()), box.bottom());
-            if (opacity == 0 || x0 >= x1) {
+            if (opacity == 0 || x0 >= x1 || y0 >= y1) {
                 return;
             }
+            const std::size_t area = static_cast<std::size_t>(x1 - x0) * static_cast<std::size_t>(y1 - y0);
             // An opaque colour over or in place of what is there: the pixel
             // is the colour, row after row.
             if (source.kind == SourceKind::Solid && source.color[3] == 255 && opacity == 256 && clipMask() == nullptr &&
@@ -594,11 +948,13 @@ void RasterPaintBackend::fillPath(const PainterPath &path, const Transform2D &tr
             // with no coverage to apply.
             if (source.kind == SourceKind::Solid && opacity == 256 && clipMask() == nullptr &&
                 state.blend == BlendMode::SourceOver) {
-                std::uint8_t *row = m_target.pixels().data() + static_cast<std::size_t>(y0) * m_target.stride() +
-                                    static_cast<std::size_t>(x0) * 4u;
-                for (int y = y0; y < y1; ++y, row += m_target.stride()) {
-                    blendSolidFull(row, source.color.data(), x1 - x0);
-                }
+                forRows(y0, y1, area, [&](int first, int end, Lane &) {
+                    std::uint8_t *row = m_target.pixels().data() + static_cast<std::size_t>(first) * m_target.stride() +
+                                        static_cast<std::size_t>(x0) * 4u;
+                    for (int y = first; y < end; ++y, row += m_target.stride()) {
+                        blendSolidFull(row, source.color.data(), x1 - x0);
+                    }
+                });
                 return;
             }
             // A gradient with one colour per row (a top-to-bottom one): each
@@ -607,42 +963,48 @@ void RasterPaintBackend::fillPath(const PainterPath &path, const Transform2D &tr
                                   (state.blend == BlendMode::SourceOver || state.blend == BlendMode::Source);
             if (source.rowConstant && replaces) {
                 const bool large = largeFill(y1 - y0, x1 - x0); // streamed, row by row
-                for (int y = y0; y < y1; ++y) {
-                    std::uint8_t c[4];
-                    fetch(source, y, x0, 1, c);
-                    if (c[3] == 255 || state.blend == BlendMode::Source) {
-                        std::uint32_t colour;
-                        std::memcpy(&colour, c, 4);
-                        fillRows(m_target.pixels().data() + static_cast<std::size_t>(y) * m_target.stride() +
-                                     static_cast<std::size_t>(x0) * 4u,
-                                 m_target.stride(), 1, x1 - x0, colour, large);
-                    } else {
-                        paintSpan(source, state, opacity, y, x0, x1 - x0, m_full.data());
+                forRows(y0, y1, area, [&](int first, int end, Lane &lane) {
+                    for (int y = first; y < end; ++y) {
+                        std::uint8_t c[4];
+                        fetch(source, y, x0, 1, c, lane);
+                        if (c[3] == 255 || state.blend == BlendMode::Source) {
+                            std::uint32_t colour;
+                            std::memcpy(&colour, c, 4);
+                            fillRows(m_target.pixels().data() + static_cast<std::size_t>(y) * m_target.stride() +
+                                         static_cast<std::size_t>(x0) * 4u,
+                                     m_target.stride(), 1, x1 - x0, colour, large);
+                        } else {
+                            paintSpan(source, state, opacity, y, x0, x1 - x0, m_full.data(), lane);
+                        }
                     }
-                }
-                streamFence(large);
+                    streamFence(large); // on the thread that streamed
+                });
                 return;
             }
             // An opaque gradient: its pixels are the result (source-over of
             // an opaque colour at full coverage is that colour), fetched
             // straight into the target.
             if (source.opaque && replaces && (source.kind == SourceKind::Linear || source.kind == SourceKind::Radial)) {
-                std::uint8_t *row = m_target.pixels().data() + static_cast<std::size_t>(y0) * m_target.stride() +
-                                    static_cast<std::size_t>(x0) * 4u;
-                for (int y = y0; y < y1; ++y, row += m_target.stride()) {
-                    fetch(source, y, x0, x1 - x0, row);
-                }
+                forRows(y0, y1, area, [&](int first, int end, Lane &lane) {
+                    std::uint8_t *row = m_target.pixels().data() + static_cast<std::size_t>(first) * m_target.stride() +
+                                        static_cast<std::size_t>(x0) * 4u;
+                    for (int y = first; y < end; ++y, row += m_target.stride()) {
+                        fetch(source, y, x0, x1 - x0, row, lane);
+                    }
+                });
                 return;
             }
-            for (int y = y0; y < y1; ++y) {
-                paintSpan(source, state, opacity, y, x0, x1 - x0, m_full.data());
-            }
+            forRows(y0, y1, area, [&](int first, int end, Lane &lane) {
+                for (int y = first; y < end; ++y) {
+                    paintSpan(source, state, opacity, y, x0, x1 - x0, m_full.data(), lane);
+                }
+            });
             return;
         }
     }
     m_rasterizer.reset(m_width, m_height);
     m_rasterizer.addPath(path, transform);
-    paint(source, rule, state);
+    paint(source, rule, state, coversMuch(transform.mapRect(path.controlBounds()), clipBox()));
 }
 
 void RasterPaintBackend::fillMasks(Span<const MaskBlit> masks, const Brush &brush, const Transform2D &brushTransform,
@@ -682,7 +1044,7 @@ void RasterPaintBackend::fillMasks(Span<const MaskBlit> masks, const Brush &brus
                 blend(pixels + static_cast<std::size_t>(y) * stride + static_cast<std::size_t>(r.x) * 4u, source.color.data(), 0,
                       row, r.width);
             } else {
-                paintSpan(source, state, opacity, y, r.x, r.width, row);
+                paintSpan(source, state, opacity, y, r.x, r.width, row, m_lanes[0]);
             }
         }
     }
@@ -742,10 +1104,10 @@ void RasterPaintBackend::drawImage(const Image &image, const RectF &source, cons
     m_scratch.addRect(target);
     m_rasterizer.reset(m_width, m_height);
     m_rasterizer.addPath(m_scratch, transform);
-    paint(s, FillRule::NonZero, state);
+    paint(s, FillRule::NonZero, state, coversMuch(transform.mapRect(target), clipBox()));
 }
 
-void RasterPaintBackend::fetch(const Source &s, int y, int x, int count, std::uint8_t *out) const {
+void RasterPaintBackend::fetch(const Source &s, int y, int x, int count, std::uint8_t *out, Lane &lane) const {
     // Pixel centres mapped back: incrementally for affine maps.
     const Transform2D &m = s.inverse;
     const double px = x + 0.5;
@@ -757,7 +1119,7 @@ void RasterPaintBackend::fetch(const Source &s, int y, int x, int count, std::ui
     const double dv = m(1, 0);
     const double dw = m(2, 0);
     if (s.kind == SourceKind::Image && s.affine && dv == 0.0 && !s.tile) {
-        fetchImageRow(s, u, v, du, count, out);
+        fetchImageRow(s, u, v, du, count, out, lane);
         return;
     }
     // A linear gradient, padded: the table index steps evenly along the row.
@@ -815,6 +1177,11 @@ void RasterPaintBackend::fetch(const Source &s, int y, int x, int count, std::ui
                 return _mm_cvttpd_epi32(at); // truncation, as the cast in gradientIndex
             };
             int i = 0;
+#ifdef CFW_GFX_AVX2
+            if (hasAvx2()) {
+                i = radialFoursAvx2(table, pdx0, pdy0, du, dv, s.cdx, s.cdy, s.a, count, out);
+            }
+#endif
             for (; i + 2 <= count; i += 2) {
                 const __m128i k = index(_mm_set_pd(i + 1, i));
                 const int k0 = _mm_cvtsi128_si32(k), k1 = _mm_cvtsi128_si32(_mm_srli_si128(k, 4));
@@ -861,7 +1228,26 @@ void RasterPaintBackend::fetch(const Source &s, int y, int x, int count, std::ui
         const double uEnd = u + du * count, vEnd = v + dv * count;
         const bool rowSafe = std::isfinite(u) && std::isfinite(v) && std::isfinite(uEnd) && std::isfinite(vEnd) &&
                              std::abs(u) < 1e8 && std::abs(v) < 1e8 && std::abs(uEnd) < 1e8 && std::abs(vEnd) < 1e8;
+#ifdef CFW_GFX_AVX2
+        // Runs of eight wholly inside, eight at a time (every texel's byte
+        // offset below y1 rows: in 32 bits).
+        const bool eights = rowSafe && hasAvx2() && static_cast<std::size_t>(s.y1) * stride < 0x7fffffffu;
+        int stop = 0; // where the scalar loop next hands over to the eights
+#endif
         for (int i = 0; i < count; ++i, u += du, v += dv) {
+#ifdef CFW_GFX_AVX2
+            if (eights && i >= stop) {
+                if (n > 0) {
+                    flush();
+                }
+                i += imageEightsAvx2(base, stride, s.x0, s.y0, s.x1, s.y1, s.straight, u, v, du, dv, count - i,
+                                     out + static_cast<std::size_t>(i) * 4u);
+                if (i >= count) {
+                    break;
+                }
+                stop = i + 8; // a run reaching outside: these one by one
+            }
+#endif
             std::uint8_t *o = out + static_cast<std::size_t>(i) * 4u;
             if (!rowSafe && (!std::isfinite(u) || !std::isfinite(v) || std::abs(u) > 1e9 || std::abs(v) > 1e9)) {
                 std::memset(o, 0, 4);
@@ -1001,7 +1387,7 @@ void RasterPaintBackend::fetch(const Source &s, int y, int x, int count, std::ui
 }
 
 void RasterPaintBackend::fetchImageRow(const Source &s, double u, double v, double du, int count,
-                                       std::uint8_t *out) const {
+                                       std::uint8_t *out, Lane &lane) const {
     // The arithmetic of fetch()'s image case, with the row work hoisted.
     const Image &img = *s.image;
     const std::size_t stride = img.stride();
@@ -1038,43 +1424,49 @@ void RasterPaintBackend::fetchImageRow(const Source &s, double u, double v, doub
     };
     // The columns, worked out once for every row that starts at the same u.
     const std::array<int, 3> key{s.x0, s.x1, s.smooth ? 1 : 0};
-    if (m_columnCount != count || m_columnU != u || m_columnStep != du || m_columnKey != key) {
-        m_columnA.resize(static_cast<std::size_t>(count));
-        m_columnB.resize(static_cast<std::size_t>(count));
-        m_columnWeight.resize(static_cast<std::size_t>(count));
+    if (lane.columnCount != count || lane.columnU != u || lane.columnStep != du || lane.columnKey != key) {
+        lane.columnA.resize(static_cast<std::size_t>(count));
+        lane.columnB.resize(static_cast<std::size_t>(count));
+        lane.columnWeight.resize(static_cast<std::size_t>(count));
         double gx = u;
         for (int i = 0; i < count; ++i, gx += du) {
             const std::size_t k = static_cast<std::size_t>(i);
             if (!std::isfinite(gx) || std::abs(gx) > 1e9) {
-                m_columnA[k] = -1;
+                lane.columnA[k] = -1;
                 continue;
             }
             if (!s.smooth) {
-                m_columnA[k] = std::clamp(static_cast<int>(std::floor(gx)), s.x0, s.x1 - 1);
+                lane.columnA[k] = std::clamp(static_cast<int>(std::floor(gx)), s.x0, s.x1 - 1);
                 continue;
             }
             const double fxd = gx - 0.5;
             const double flx = std::floor(fxd);
-            m_columnWeight[k] = static_cast<std::uint32_t>((fxd - flx) * 256.0);
+            lane.columnWeight[k] = static_cast<std::uint32_t>((fxd - flx) * 256.0);
             const int ix = static_cast<int>(flx);
-            m_columnA[k] = std::clamp(ix, s.x0, s.x1 - 1);
-            m_columnB[k] = std::clamp(ix + 1, s.x0, s.x1 - 1);
+            lane.columnA[k] = std::clamp(ix, s.x0, s.x1 - 1);
+            lane.columnB[k] = std::clamp(ix + 1, s.x0, s.x1 - 1);
         }
-        m_columnCount = count;
-        m_columnU = u;
-        m_columnStep = du;
-        m_columnKey = key;
+        lane.columnCount = count;
+        lane.columnU = u;
+        lane.columnStep = du;
+        lane.columnKey = key;
     }
     int first = 0;
+#ifdef CFW_GFX_AVX2
+    if (s.smooth && !s.tinted && hasAvx2()) {
+        first = imageRowEightsAvx2(rowA, rowB, lane.columnA.data(), lane.columnB.data(), lane.columnWeight.data(), fy,
+                                   s.straight, count, out);
+    }
+#endif
 #ifdef CFW_GFX_SSE2
     if (s.smooth && !s.tinted) {
         for (; first + 2 <= count; first += 2) {
             const std::size_t k = static_cast<std::size_t>(first);
-            const int a0 = m_columnA[k], a1 = m_columnA[k + 1];
+            const int a0 = lane.columnA[k], a1 = lane.columnA[k + 1];
             if (a0 < 0 || a1 < 0) {
                 break; // the scalar loop takes it from here
             }
-            const int b0 = m_columnB[k], b1 = m_columnB[k + 1];
+            const int b0 = lane.columnB[k], b1 = lane.columnB[k + 1];
             std::uint32_t ta[4], tb[4];
             std::memcpy(&ta[0], rowA + static_cast<std::size_t>(a0) * 4u, 4);
             std::memcpy(&ta[1], rowA + static_cast<std::size_t>(b0) * 4u, 4);
@@ -1084,14 +1476,14 @@ void RasterPaintBackend::fetchImageRow(const Source &s, double u, double v, doub
             std::memcpy(&tb[1], rowA + static_cast<std::size_t>(b1) * 4u, 4);
             std::memcpy(&tb[2], rowB + static_cast<std::size_t>(a1) * 4u, 4);
             std::memcpy(&tb[3], rowB + static_cast<std::size_t>(b1) * 4u, 4);
-            bilinearTwo(ta, m_columnWeight[k], fy, tb, m_columnWeight[k + 1], fy, s.straight, out + k * 4u);
+            bilinearTwo(ta, lane.columnWeight[k], fy, tb, lane.columnWeight[k + 1], fy, s.straight, out + k * 4u);
         }
     }
 #endif
     out += static_cast<std::size_t>(first) * 4u;
     for (int i = first; i < count; ++i, out += 4) {
         const std::size_t k = static_cast<std::size_t>(i);
-        const int ax = m_columnA[k];
+        const int ax = lane.columnA[k];
         if (ax < 0) {
             std::memset(out, 0, 4);
             continue;
@@ -1100,8 +1492,8 @@ void RasterPaintBackend::fetchImageRow(const Source &s, double u, double v, doub
         if (!s.smooth) {
             texel(rowA, ax, r);
         } else {
-            const std::uint32_t fx = m_columnWeight[k];
-            const int bx = m_columnB[k];
+            const std::uint32_t fx = lane.columnWeight[k];
+            const int bx = lane.columnB[k];
             std::uint32_t p00[4], p10[4], p01[4], p11[4];
             texel(rowA, ax, p00);
             texel(rowA, bx, p10);
@@ -1124,12 +1516,30 @@ void RasterPaintBackend::fetchImageRow(const Source &s, double u, double v, doub
     }
 }
 
-void RasterPaintBackend::paint(const Source &source, FillRule rule, const CompositeState &state) {
+void RasterPaintBackend::paint(const Source &source, FillRule rule, const CompositeState &state, bool large) {
     const int opacity = static_cast<int>(std::lround(std::clamp(state.opacity, 0.0f, 1.0f) * 256.0f));
     if (opacity == 0) {
         return;
     }
     const Recti box = clipBox();
+    // A solid colour is blended faster than its spans would be copied.
+    if (!large || source.kind == SourceKind::Solid || PaintThreads::instance().lanes() < 2) {
+        m_rasterizer.sweep(rule, [&](int y, int x, Span<const std::uint8_t> coverage) {
+            if (y < box.y || y >= box.bottom()) {
+                return;
+            }
+            const int begin = std::max(x, box.x);
+            const int end = std::min(x + static_cast<int>(coverage.size()), box.right());
+            if (begin < end) {
+                paintSpan(source, state, opacity, y, begin, end - begin, coverage.data() + (begin - x), m_lanes[0]);
+            }
+        });
+        return;
+    }
+    // A large shape: its spans kept, then painted in bands of rows on
+    // several threads (spans come row by row, top down).
+    m_spans.clear();
+    m_spanCoverage.clear();
     m_rasterizer.sweep(rule, [&](int y, int x, Span<const std::uint8_t> coverage) {
         if (y < box.y || y >= box.bottom()) {
             return;
@@ -1137,15 +1547,44 @@ void RasterPaintBackend::paint(const Source &source, FillRule rule, const Compos
         const int begin = std::max(x, box.x);
         const int end = std::min(x + static_cast<int>(coverage.size()), box.right());
         if (begin < end) {
-            paintSpan(source, state, opacity, y, begin, end - begin, coverage.data() + (begin - x));
+            m_spans.push_back({y, begin, end - begin, m_spanCoverage.size()});
+            m_spanCoverage.insert(m_spanCoverage.end(), coverage.data() + (begin - x), coverage.data() + (end - x));
         }
+    });
+    if (m_spans.empty()) {
+        return;
+    }
+    const auto paintSpans = [&](std::size_t from, std::size_t to, Lane &lane) {
+        for (std::size_t i = from; i < to; ++i) {
+            const SpanRecord &r = m_spans[i];
+            paintSpan(source, state, opacity, r.y, r.x, r.count, m_spanCoverage.data() + r.offset, lane);
+        }
+    };
+    const bool ordered = std::is_sorted(m_spans.begin(), m_spans.end(),
+                                        [](const SpanRecord &a, const SpanRecord &b) { return a.y < b.y; });
+    if (!ordered) {
+        paintSpans(0, m_spans.size(), m_lanes[0]);
+        return;
+    }
+    // Bands of rows, each its spans (a row's spans never split, so no two
+    // threads write one pixel).
+    const int top = m_spans.front().y;
+    const int bottom = m_spans.back().y + 1;
+    forRows(top, bottom, m_spanCoverage.size(), [&](int first, int end, Lane &lane) {
+        const auto at = [&](int y) {
+            return static_cast<std::size_t>(
+                std::lower_bound(m_spans.begin(), m_spans.end(), y,
+                                 [](const SpanRecord &r, int row) { return r.y < row; }) -
+                m_spans.begin());
+        };
+        paintSpans(at(first), at(end), lane);
     });
 }
 
 // Composites `count` pixels of row y from x with the given coverage (inside
 // the clip box): clip mask and opacity applied, then the source blended.
 void RasterPaintBackend::paintSpan(const Source &source, const CompositeState &state, int opacity, int y, int begin, int count,
-                                   const std::uint8_t *c) {
+                                   const std::uint8_t *c, Lane &lane) {
     const std::uint8_t *mask = clipMask();
     const BlendFn blend = blendFor(state.blend);
     if (mask != nullptr || opacity != 256) {
@@ -1157,9 +1596,10 @@ void RasterPaintBackend::paintSpan(const Source &source, const CompositeState &s
             if (m != nullptr) {
                 v = mul255(v, m[i]);
             }
-            m_coverage[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>((v * static_cast<std::uint32_t>(opacity)) >> 8);
+            lane.coverage[static_cast<std::size_t>(i)] =
+                static_cast<std::uint8_t>((v * static_cast<std::uint32_t>(opacity)) >> 8);
         }
-        c = m_coverage.data();
+        c = lane.coverage.data();
     }
     std::uint8_t *d = m_target.pixels().data() + static_cast<std::size_t>(y) * m_target.stride() + static_cast<std::size_t>(begin) * 4u;
     if (source.kind == SourceKind::Solid) {
@@ -1167,11 +1607,11 @@ void RasterPaintBackend::paintSpan(const Source &source, const CompositeState &s
     } else if (source.rowConstant) {
         // One colour for the whole span: blended as a solid colour.
         std::uint8_t colour[4];
-        fetch(source, y, begin, 1, colour);
+        fetch(source, y, begin, 1, colour, lane);
         blend(d, colour, 0, c, count);
     } else {
-        fetch(source, y, begin, count, m_pixels.data());
-        blend(d, m_pixels.data(), 4, c, count);
+        fetch(source, y, begin, count, lane.pixels.data(), lane);
+        blend(d, lane.pixels.data(), 4, c, count);
     }
 }
 

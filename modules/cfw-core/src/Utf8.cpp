@@ -2,12 +2,17 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 namespace cfw {
 
 namespace {
 
 bool isContinuation(unsigned char byte) noexcept { return (byte & 0xC0u) == 0x80u; }
+
+// UTF-16 to UTF-8 conversions up to this many units use a scratch buffer
+// kept per thread (at most 3 MiB).
+constexpr std::size_t kScratchUnits = std::size_t{1} << 20;
 
 bool isSurrogate(char32_t cp) noexcept { return cp >= 0xD800u && cp <= 0xDFFFu; }
 
@@ -151,24 +156,27 @@ std::size_t countCodepoints(StringView text) noexcept {
 Result<std::u16string> utf8ToUtf16(StringView text) {
     const auto *p = reinterpret_cast<const unsigned char *>(text.data());
     const std::size_t n = text.size();
-    // Exact for valid text: a unit per character, two above U+FFFF (a
-    // 4-byte lead). Counted in blocks of 127 bytes (at most 2 each) so the
-    // sum fits a byte and the loop runs wide. Invalid text stops at its
-    // first bad byte, before this count of what precedes it is passed.
-    std::size_t units = 0;
-    for (std::size_t i = 0; i < n;) {
-        const std::size_t end = std::min(n, i + 127);
-        std::uint8_t c = 0;
-        for (; i < end; ++i) {
-            c = static_cast<std::uint8_t>(c + static_cast<std::uint8_t>((p[i] & 0xC0u) != 0x80u) + static_cast<std::uint8_t>(p[i] >= 0xF0u));
-        }
-        units += c;
-    }
-    std::u16string out(units, u'\0');
+    // At most a unit a byte: sized for that and cut down at the end, which
+    // costs less than counting first.
+    std::u16string out(n, u'\0');
     char16_t *o = out.data();
     std::size_t i = 0;
     while (i < n) {
-        while (i < n && p[i] < 0x80u) { // ASCII runs: a tight loop of their own
+        // ASCII runs: eight bytes at a time while all eight are, then a
+        // tight loop of their own.
+        while (i + 8 <= n) {
+            std::uint64_t eight;
+            std::memcpy(&eight, p + i, 8);
+            if ((eight & 0x8080808080808080u) != 0) {
+                break;
+            }
+            for (std::size_t k = 0; k < 8; ++k) {
+                o[k] = p[i + k];
+            }
+            o += 8;
+            i += 8;
+        }
+        while (i < n && p[i] < 0x80u) {
             *o++ = p[i++];
         }
         if (i >= n) {
@@ -184,6 +192,17 @@ Result<std::u16string> utf8ToUtf16(StringView text) {
             // Three bytes, with no overlong (E0) or surrogate (ED) lead to check.
             *o++ = static_cast<char16_t>(((lead & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu));
             i += 3;
+            continue;
+        }
+        if (lead >= 0xF0u && lead <= 0xF4u && i + 3 < n && isContinuation(p[i + 1]) && isContinuation(p[i + 2]) &&
+            isContinuation(p[i + 3]) && (lead != 0xF0u || p[i + 1] >= 0x90u) && (lead != 0xF4u || p[i + 1] <= 0x8Fu)) {
+            // Four bytes (not overlong, not past U+10FFFF): a surrogate pair.
+            const char32_t v = (((lead & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12) | ((p[i + 2] & 0x3Fu) << 6) |
+                                (p[i + 3] & 0x3Fu)) -
+                               0x10000u;
+            *o++ = static_cast<char16_t>(0xD800u + (v >> 10));
+            *o++ = static_cast<char16_t>(0xDC00u + (v & 0x3FFu));
+            i += 4;
             continue;
         }
         const Utf8Char decoded = decodeUtf8At(text, i);
@@ -205,19 +224,31 @@ Result<std::u16string> utf8ToUtf16(StringView text) {
 
 namespace {
 
-// Decodes UTF-16 into UTF-8. Returns the unit offset of the first unpaired
-// surrogate if `strict`, otherwise substitutes U+FFFD and returns text.size().
-std::size_t convertUtf16(std::u16string_view text, String &out, bool strict) {
+// Decodes UTF-16 into UTF-8 at `o`, which has room for 3 bytes a unit (a
+// pair's 4 fit its 6). Returns the unit offset of the first unpaired
+// surrogate if `strict` (bytes before it written), otherwise substitutes
+// U+FFFD and returns text.size(); `written` gets the byte count.
+std::size_t convertUtf16(std::u16string_view text, char *const start, std::size_t &written, bool strict) {
     const std::size_t n = text.size();
     const char16_t *t = text.data();
-    // Room for the worst, 3 bytes a unit (a pair's 4 fit its 6), cut to
-    // size at the end: cheaper than counting first.
-    const std::size_t base = out.size();
-    out.resize(base + n * 3);
-    char *o = out.data() + base;
+    char *o = start;
     std::size_t i = 0;
     while (i < n) {
-        while (i < n && t[i] < 0x80u) { // ASCII runs: a tight loop of their own
+        // ASCII runs: four units at a time while all four are, then a tight
+        // loop of their own.
+        while (i + 4 <= n) {
+            std::uint64_t four;
+            std::memcpy(&four, t + i, 8);
+            if ((four & 0xFF80FF80FF80FF80u) != 0) {
+                break;
+            }
+            for (std::size_t k = 0; k < 4; ++k) {
+                o[k] = static_cast<char>(t[i + k]);
+            }
+            o += 4;
+            i += 4;
+        }
+        while (i < n && t[i] < 0x80u) {
             *o++ = static_cast<char>(t[i++]);
         }
         if (i >= n) {
@@ -229,7 +260,7 @@ std::size_t convertUtf16(std::u16string_view text, String &out, bool strict) {
             ++i;
         } else if (isSurrogate(cp)) {
             if (strict) {
-                out.resize(static_cast<std::size_t>(o - out.data()));
+                written = static_cast<std::size_t>(o - start);
                 return i;
             }
             cp = kReplacementCharacter;
@@ -249,15 +280,36 @@ std::size_t convertUtf16(std::u16string_view text, String &out, bool strict) {
             *o++ = static_cast<char>(0x80u | (cp & 0x3Fu));
         }
     }
-    out.resize(static_cast<std::size_t>(o - out.data()));
+    written = static_cast<std::size_t>(o - start);
     return n;
+}
+
+// Converts into a scratch buffer kept per thread, then copies the exact
+// result out: a fresh string of the worst size would be zero-filled first
+// and cut down after, which costs more than the copy. Text too long for
+// the scratch converts in place in its own string.
+std::size_t utf16ToUtf8Into(std::u16string_view text, String &out, bool strict) {
+    std::size_t written = 0;
+    if (text.size() <= kScratchUnits) {
+        thread_local std::vector<char> scratch;
+        if (scratch.size() < text.size() * 3) {
+            scratch.resize(std::max(text.size() * 3, std::size_t{4096}));
+        }
+        const std::size_t done = convertUtf16(text, scratch.data(), written, strict);
+        out.assign(scratch.data(), written);
+        return done;
+    }
+    out.resize(text.size() * 3);
+    const std::size_t done = convertUtf16(text, out.data(), written, strict);
+    out.resize(written);
+    return done;
 }
 
 } // namespace
 
 Result<String> utf16ToUtf8(std::u16string_view text) {
     String out;
-    const std::size_t bad = convertUtf16(text, out, true);
+    const std::size_t bad = utf16ToUtf8Into(text, out, true);
     if (bad != text.size()) {
         return Error(ErrorCode::ParseError, "unpaired UTF-16 surrogate").with("offset", std::to_string(bad));
     }
@@ -266,7 +318,7 @@ Result<String> utf16ToUtf8(std::u16string_view text) {
 
 String utf16ToUtf8Lossy(std::u16string_view text) {
     String out;
-    (void)convertUtf16(text, out, false);
+    (void)utf16ToUtf8Into(text, out, false);
     return out;
 }
 

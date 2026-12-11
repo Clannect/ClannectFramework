@@ -1,12 +1,16 @@
 // Baseline JPEG encoder: JFIF, YCbCr with optional 4:2:0 subsampling, the
-// IJG quality scale, and the standard Huffman tables.
+// IJG quality scale, and the standard Huffman tables. The DCT is Arai, Agui
+// and Nakajima's (5 multiplications a row), in float, its scale folded into
+// the quantiser; each step works on eight rows or columns at once (loops the
+// compiler vectorises).
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <new>
-#include <numbers>
 
 #include "JpegTables.h"
 #include "cfw/image/Jpeg.h"
@@ -34,31 +38,69 @@ struct HuffmanCode {
     }
 };
 
+// Writes the entropy-coded data after what `out` holds: 32 bits at a time
+// when none of their bytes is 0xFF (which needs a stuffed zero after it).
 class BitWriter {
 public:
-    explicit BitWriter(std::vector<std::byte> &out) noexcept : m_out(out) {}
+    explicit BitWriter(std::vector<std::byte> &out) : m_out(out), m_size(out.size()) {}
 
+    // Room for one block's worth (at most 64 codes of 27 bits, each byte
+    // possibly stuffed) before it is written.
+    void reserveBlock() {
+        if (m_out.size() - m_size < 512) {
+            m_out.resize(std::max<std::size_t>(m_out.size() * 2, m_size + 4096));
+        }
+    }
+
+    // n (at most 27) bits, the low ones of `bits`.
     void put(std::uint32_t bits, unsigned n) {
         m_bits = (m_bits << n) | (bits & ((1u << n) - 1u));
         m_count += n;
-        while (m_count >= 8) {
-            const auto byte = static_cast<std::uint8_t>(m_bits >> (m_count - 8));
-            m_out.push_back(static_cast<std::byte>(byte));
-            if (byte == 0xFF) {
-                m_out.push_back(std::byte{0}); // byte stuffing
+        if (m_count >= 32) {
+            m_count -= 32;
+            const auto word = static_cast<std::uint32_t>(m_bits >> m_count);
+            if (!hasFF(word)) {
+                std::byte *o = m_out.data() + m_size;
+                o[0] = static_cast<std::byte>(word >> 24);
+                o[1] = static_cast<std::byte>(word >> 16);
+                o[2] = static_cast<std::byte>(word >> 8);
+                o[3] = static_cast<std::byte>(word);
+                m_size += 4;
+            } else {
+                for (int shift = 24; shift >= 0; shift -= 8) {
+                    emit(static_cast<std::uint8_t>(word >> shift));
+                }
             }
-            m_count -= 8;
         }
     }
-    // Pads the last byte with 1 bits (T.81 F.1.2.3).
+    // Pads the last byte with 1 bits (T.81 F.1.2.3); leaves `out` holding
+    // exactly what was written.
     void flush() {
-        if (m_count > 0) {
-            put(0x7Fu, 8 - m_count);
+        while (m_count >= 8) {
+            m_count -= 8;
+            emit(static_cast<std::uint8_t>(m_bits >> m_count));
         }
+        if (m_count > 0) {
+            emit(static_cast<std::uint8_t>((m_bits << (8 - m_count)) | (0xFFu >> m_count)));
+            m_count = 0;
+        }
+        m_out.resize(m_size);
     }
 
 private:
+    static bool hasFF(std::uint32_t w) noexcept {
+        const std::uint32_t x = ~w; // 0xFF bytes become zero
+        return ((x - 0x01010101u) & ~x & 0x80808080u) != 0;
+    }
+    void emit(std::uint8_t byte) {
+        m_out[m_size++] = static_cast<std::byte>(byte);
+        if (byte == 0xFF) {
+            m_out[m_size++] = std::byte{0}; // byte stuffing
+        }
+    }
+
     std::vector<std::byte> &m_out;
+    std::size_t m_size; // bytes written
     std::uint64_t m_bits = 0;
     unsigned m_count = 0;
 };
@@ -79,80 +121,148 @@ std::array<std::uint8_t, 64> scaledQuant(const std::array<std::uint8_t, 64> &bas
     return out;
 }
 
-struct DctTable {
-    std::array<double, 64> c{}; // c[u * 8 + x] = C(u) / 2 * cos((2x + 1) u pi / 16)
-    DctTable() {
-        for (std::size_t u = 0; u < 8; ++u) {
-            const double cu = u == 0 ? std::sqrt(0.5) : 1.0;
-            for (std::size_t x = 0; x < 8; ++x) {
-                c[u * 8 + x] = cu / 2.0 * std::cos((2.0 * static_cast<double>(x) + 1.0) * static_cast<double>(u) * std::numbers::pi / 16.0);
-            }
-        }
-    }
-};
-
-// Forward DCT of an 8x8 block of level-shifted samples, then quantisation.
-void fdctQuantize(const std::array<float, 64> &in, const std::array<std::uint8_t, 64> &q, std::array<int, 64> &out) {
-    static const DctTable table;
-    std::array<double, 64> tmp{};
-    for (std::size_t y = 0; y < 8; ++y) {
-        for (std::size_t u = 0; u < 8; ++u) {
-            double s = 0;
-            for (std::size_t x = 0; x < 8; ++x) {
-                s += table.c[u * 8 + x] * in[y * 8 + x];
-            }
-            tmp[y * 8 + u] = s;
-        }
-    }
-    for (std::size_t u = 0; u < 8; ++u) {
-        for (std::size_t v = 0; v < 8; ++v) {
-            double s = 0;
-            for (std::size_t y = 0; y < 8; ++y) {
-                s += table.c[v * 8 + y] * tmp[y * 8 + u];
-            }
-            // Baseline allows 11-bit DC and 10-bit AC magnitudes.
-            const int limit = u == 0 && v == 0 ? 2047 : 1023;
-            out[v * 8 + u] = std::clamp(static_cast<int>(std::lround(s / q[v * 8 + u])), -limit, limit);
-        }
+// One AAN DCT pass over eight vectors of eight (vector k: in + k stride;
+// lane i of each is column i), into d (vector k at d + 8k).
+void aanPass(const float *in, std::size_t stride, float *d) {
+    for (std::size_t i = 0; i < 8; ++i) {
+        const float *c = in + i;
+        const float t0 = c[0] + c[7 * stride], t7 = c[0] - c[7 * stride];
+        const float t1 = c[stride] + c[6 * stride], t6 = c[stride] - c[6 * stride];
+        const float t2 = c[2 * stride] + c[5 * stride], t5 = c[2 * stride] - c[5 * stride];
+        const float t3 = c[3 * stride] + c[4 * stride], t4 = c[3 * stride] - c[4 * stride];
+        // Even part.
+        const float t10 = t0 + t3, t13 = t0 - t3, t11 = t1 + t2, t12 = t1 - t2;
+        d[i] = t10 + t11;
+        d[32 + i] = t10 - t11;
+        const float z1 = (t12 + t13) * 0.707106781f;
+        d[16 + i] = t13 + z1;
+        d[48 + i] = t13 - z1;
+        // Odd part.
+        const float o10 = t4 + t5, o11 = t5 + t6, o12 = t6 + t7;
+        const float z5 = (o10 - o12) * 0.382683433f;
+        const float z2 = 0.541196100f * o10 + z5;
+        const float z4 = 1.306562965f * o12 + z5;
+        const float z3 = o11 * 0.707106781f;
+        const float z11 = t7 + z3, z13 = t7 - z3;
+        d[40 + i] = z13 + z2;
+        d[24 + i] = z13 - z2;
+        d[8 + i] = z11 + z4;
+        d[56 + i] = z11 - z4;
     }
 }
 
-unsigned bitLength(unsigned v) noexcept {
-    unsigned n = 0;
-    while (v != 0) {
-        ++n;
-        v >>= 1;
+// The quantiser of each coefficient as the DCT leaves it (row u, column v:
+// horizontal frequency v... see fdctQuantize), times the AAN scale.
+std::array<float, 64> divisors(const std::array<std::uint8_t, 64> &q) {
+    std::array<double, 8> scale{};
+    for (std::size_t k = 0; k < 8; ++k) {
+        scale[k] = k == 0 ? 1.0 : std::cos(static_cast<double>(k) * 3.14159265358979323846 / 16.0) * std::sqrt(2.0);
     }
-    return n;
+    std::array<float, 64> out{};
+    for (std::size_t u = 0; u < 8; ++u) {     // horizontal frequency
+        for (std::size_t v = 0; v < 8; ++v) { // vertical frequency
+            out[u * 8 + v] = static_cast<float>(1.0 / (q[v * 8 + u] * scale[u] * scale[v] * 8.0));
+        }
+    }
+    return out;
 }
+
+// For zigzag position k: where fdctQuantize leaves that coefficient (it
+// leaves horizontal frequency u, vertical v at u * 8 + v).
+constexpr std::array<std::uint8_t, 64> transposedZigzag() {
+    std::array<std::uint8_t, 64> out{};
+    for (std::size_t k = 0; k < 64; ++k) {
+        const unsigned n = kZigzag[k];
+        out[k] = static_cast<std::uint8_t>((n % 8) * 8 + n / 8);
+    }
+    return out;
+}
+constexpr std::array<std::uint8_t, 64> kZigzagT = transposedZigzag();
+
+// The other way: for where fdctQuantize leaves a coefficient, its zigzag
+// position.
+constexpr std::array<std::uint8_t, 64> zigzagPositions() {
+    std::array<std::uint8_t, 64> out{};
+    for (std::size_t k = 0; k < 64; ++k) {
+        out[kZigzagT[k]] = static_cast<std::uint8_t>(k);
+    }
+    return out;
+}
+constexpr std::array<std::uint8_t, 64> kZigzagPosition = zigzagPositions();
+
+// Forward DCT of an 8x8 block of level-shifted samples (rows `stride`
+// apart), then quantisation, rounded to nearest. Leaves the coefficient of
+// horizontal frequency u and vertical v at out[u * 8 + v].
+void fdctQuantize(const float *samples, std::size_t stride, const std::array<float, 64> &divisor,
+                  std::array<int, 64> &out) {
+    std::array<float, 64> block;
+    aanPass(samples, stride, block.data()); // down each column: block[v * 8 + x]
+    std::array<float, 64> t;
+    for (std::size_t r = 0; r < 8; ++r) {
+        for (std::size_t c = 0; c < 8; ++c) {
+            t[c * 8 + r] = block[r * 8 + c];
+        }
+    }
+    aanPass(t.data(), 8, block.data()); // along each row: block[u * 8 + v]
+    for (std::size_t i = 0; i < 64; ++i) {
+        // Baseline allows 11-bit DC and 10-bit AC magnitudes: clamped first
+        // (the same as after rounding), then rounded to nearest, halves up
+        // (the offset keeps the truncation a floor).
+        const float limit = i == 0 ? 2047.0f : 1023.0f;
+        const float v = std::min(std::max(block[i] * divisor[i], -limit), limit);
+        out[i] = static_cast<int>(v + 16384.5f) - 16384;
+    }
+}
+
+unsigned bitLength(unsigned v) noexcept { return static_cast<unsigned>(std::bit_width(v)); }
 
 void encodeBlock(BitWriter &w, const std::array<int, 64> &coef, int &predictor, const HuffmanCode &dc,
                  const HuffmanCode &ac) {
+    w.reserveBlock();
+    // Each code and the bits after it in one put (at most 16 + 11 bits).
+    const auto extra = [](int v, unsigned size) {
+        return static_cast<std::uint32_t>(v < 0 ? v - 1 : v) & ((1u << size) - 1u);
+    };
     const int diff = coef[0] - predictor;
     predictor = coef[0];
     const unsigned dcSize = bitLength(static_cast<unsigned>(std::abs(diff)));
-    w.put(dc.code[dcSize], dc.size[dcSize]);
-    if (dcSize != 0) {
-        w.put(static_cast<std::uint32_t>(diff < 0 ? diff - 1 : diff), dcSize);
+    w.put(static_cast<std::uint32_t>(dc.code[dcSize]) << dcSize | extra(diff, dcSize), dc.size[dcSize] + dcSize);
+    // Which coefficients are not zero (most are): as stored, then by zigzag
+    // position.
+    std::array<std::uint8_t, 64> flags;
+    for (std::size_t i = 0; i < 64; ++i) {
+        flags[i] = coef[i] != 0 ? 1 : 0;
     }
-    int run = 0;
-    for (std::size_t k = 1; k < 64; ++k) {
-        const int v = coef[kZigzag[k]];
-        if (v == 0) {
-            ++run;
-            continue;
+    std::uint64_t stored = 0;
+    for (std::size_t g = 0; g < 8; ++g) {
+        // Eight flags (one per byte) to eight bits: the multiplication moves
+        // byte i's bit to bit 56 + i, with no two terms on one bit.
+        std::uint64_t eight = 0; // flag i in byte i (one load where bytes are little-endian)
+        for (std::size_t i = 0; i < 8; ++i) {
+            eight |= static_cast<std::uint64_t>(flags[g * 8 + i]) << (8 * i);
         }
-        while (run > 15) {
+        stored |= ((eight * 0x0102040810204080u) >> 56) << (g * 8);
+    }
+    stored &= ~std::uint64_t{1}; // the DC coefficient is coded above
+    std::uint64_t nonzero = 0;
+    for (; stored != 0; stored &= stored - 1) {
+        nonzero |= std::uint64_t{1} << kZigzagPosition[static_cast<std::size_t>(std::countr_zero(stored))];
+    }
+    unsigned last = 0; // the last coefficient coded
+    while (nonzero != 0) {
+        const auto k = static_cast<unsigned>(std::countr_zero(nonzero));
+        nonzero &= nonzero - 1;
+        unsigned run = k - last - 1;
+        for (; run > 15; run -= 16) {
             w.put(ac.code[0xF0], ac.size[0xF0]); // 16 zeros
-            run -= 16;
         }
+        const int v = coef[kZigzagT[k]];
         const unsigned size = bitLength(static_cast<unsigned>(std::abs(v)));
-        const unsigned symbol = static_cast<unsigned>(run) << 4 | size;
-        w.put(ac.code[symbol], ac.size[symbol]);
-        w.put(static_cast<std::uint32_t>(v < 0 ? v - 1 : v), size);
-        run = 0;
+        const unsigned symbol = run << 4 | size;
+        w.put(static_cast<std::uint32_t>(ac.code[symbol]) << size | extra(v, size), ac.size[symbol] + size);
+        last = k;
     }
-    if (run > 0) {
+    if (last != 63) {
         w.put(ac.code[0x00], ac.size[0x00]); // end of block
     }
 }
@@ -191,27 +301,87 @@ Result<std::vector<std::byte>> encode(const Image &source, const JpegEncodeOptio
     const std::size_t paddedW = (width + mcu - 1) / mcu * mcu;
     const std::size_t paddedH = (height + mcu - 1) / mcu * mcu;
 
-    // Full-resolution Y, Cb, Cr (jccolor.c constants), edges replicated.
+    // Y, Cb, Cr of one row of MCUs (jccolor.c constants, less 128: level
+    // shifted), edges replicated: made as each row of MCUs is coded.
+    // Subsampled chroma is that of each 2x2 average.
+    const std::size_t chromaW = options.subsampleChroma ? paddedW / 2 : paddedW;
+    const std::size_t chromaRows = options.subsampleChroma ? mcu / 2 : mcu;
     std::vector<float> planes[3];
-    for (auto &p : planes) {
-        p.resize(paddedW * paddedH);
-    }
-    for (std::size_t y = 0; y < paddedH; ++y) {
-        const Span<const std::uint8_t> row = image->row(static_cast<std::uint32_t>(std::min(y, height - 1)));
-        for (std::size_t x = 0; x < paddedW; ++x) {
-            const std::uint8_t *px = row.data() + std::min(x, width - 1) * 4;
-            const float r = px[0];
-            const float g = px[1];
-            const float b = px[2];
-            const std::size_t i = y * paddedW + x;
-            planes[0][i] = 0.29900f * r + 0.58700f * g + 0.11400f * b;
-            planes[1][i] = -0.16874f * r - 0.33126f * g + 0.50000f * b + 128.0f;
-            planes[2][i] = 0.50000f * r - 0.41869f * g - 0.08131f * b + 128.0f;
+    planes[0].resize(paddedW * mcu);
+    planes[1].resize(chromaW * chromaRows);
+    planes[2].resize(chromaW * chromaRows);
+    const auto convertRows = [&](std::size_t y0) {
+        const auto sourceRow = [&](std::size_t r) { // below the image: the last row again
+            return image->row(static_cast<std::uint32_t>(std::min(y0 + r, height - 1))).data();
+        };
+        // A pixel as one word, red in its low byte (one load each where bytes
+        // are little-endian: the loops vectorise).
+        const auto word = [](const std::uint8_t *p) {
+            if constexpr (std::endian::native == std::endian::little) {
+                std::uint32_t w;
+                std::memcpy(&w, p, 4);
+                return w;
+            } else {
+                return static_cast<std::uint32_t>(p[0]) | static_cast<std::uint32_t>(p[1]) << 8 |
+                       static_cast<std::uint32_t>(p[2]) << 16 | static_cast<std::uint32_t>(p[3]) << 24;
+            }
+        };
+        for (std::size_t r = 0; r < mcu; ++r) {
+            float *py = planes[0].data() + r * paddedW;
+            const std::uint8_t *px = sourceRow(r);
+            for (std::size_t x = 0; x < width; ++x) {
+                const std::uint32_t w = word(px + x * 4);
+                py[x] = 0.29900f * static_cast<float>(w & 0xFFu) + 0.58700f * static_cast<float>((w >> 8) & 0xFFu) +
+                        0.11400f * static_cast<float>((w >> 16) & 0xFFu) - 128.0f;
+            }
+            std::fill(py + width, py + paddedW, py[width - 1]); // right of it: the last column again
         }
-    }
+        for (std::size_t r = 0; r < chromaRows; ++r) {
+            float *pb = planes[1].data() + r * chromaW;
+            float *pr = planes[2].data() + r * chromaW;
+            if (!options.subsampleChroma) {
+                const std::uint8_t *px = sourceRow(r);
+                for (std::size_t x = 0; x < width; ++x, px += 4) {
+                    const float red = px[0], green = px[1], blue = px[2];
+                    pb[x] = -0.16874f * red - 0.33126f * green + 0.50000f * blue;
+                    pr[x] = 0.50000f * red - 0.41869f * green - 0.08131f * blue;
+                }
+                std::fill(pb + width, pb + paddedW, pb[width - 1]);
+                std::fill(pr + width, pr + paddedW, pr[width - 1]);
+                continue;
+            }
+            const std::uint8_t *top = sourceRow(2 * r);
+            const std::uint8_t *bottom = sourceRow(2 * r + 1);
+            const std::size_t pairs = width / 2; // whole 2x2 squares
+            for (std::size_t x = 0; x < pairs; ++x) {
+                const std::uint32_t a0 = word(top + x * 8), a1 = word(top + x * 8 + 4);
+                const std::uint32_t b0 = word(bottom + x * 8), b1 = word(bottom + x * 8 + 4);
+                // Red and blue summed in 16-bit halves, green on its own
+                // (four bytes sum to at most 1020).
+                const std::uint32_t rb = (a0 & 0x00FF00FFu) + (a1 & 0x00FF00FFu) + (b0 & 0x00FF00FFu) + (b1 & 0x00FF00FFu);
+                const std::uint32_t g =
+                    ((a0 >> 8) & 0xFFu) + ((a1 >> 8) & 0xFFu) + ((b0 >> 8) & 0xFFu) + ((b1 >> 8) & 0xFFu);
+                const float red = static_cast<float>(rb & 0xFFFFu) * 0.25f;
+                const float green = static_cast<float>(g) * 0.25f;
+                const float blue = static_cast<float>(rb >> 16) * 0.25f;
+                pb[x] = -0.16874f * red - 0.33126f * green + 0.50000f * blue;
+                pr[x] = 0.50000f * red - 0.41869f * green - 0.08131f * blue;
+            }
+            for (std::size_t x = pairs; x < chromaW; ++x) { // the last column replicated into the rest
+                const std::size_t x0 = std::min(2 * x, width - 1) * 4, x1 = std::min(2 * x + 1, width - 1) * 4;
+                const float red = static_cast<float>(top[x0] + top[x1] + bottom[x0] + bottom[x1]) * 0.25f;
+                const float green = static_cast<float>(top[x0 + 1] + top[x1 + 1] + bottom[x0 + 1] + bottom[x1 + 1]) * 0.25f;
+                const float blue = static_cast<float>(top[x0 + 2] + top[x1 + 2] + bottom[x0 + 2] + bottom[x1 + 2]) * 0.25f;
+                pb[x] = -0.16874f * red - 0.33126f * green + 0.50000f * blue;
+                pr[x] = 0.50000f * red - 0.41869f * green - 0.08131f * blue;
+            }
+        }
+    };
 
     const auto lumQ = scaledQuant(jpeg::kLuminanceQuant, options.quality);
     const auto chromQ = scaledQuant(jpeg::kChrominanceQuant, options.quality);
+    const auto lumDivisors = divisors(lumQ);
+    const auto chromDivisors = divisors(chromQ);
     const HuffmanCode dcLum(jpeg::kDcLuminance);
     const HuffmanCode acLum(jpeg::kAcLuminance);
     const HuffmanCode dcChrom(jpeg::kDcChrominance);
@@ -282,40 +452,19 @@ Result<std::vector<std::byte>> encode(const Image &source, const JpegEncodeOptio
 
     BitWriter w(out);
     std::array<int, 3> predictors{};
-    std::array<float, 64> block{};
     std::array<int, 64> coef{};
-    const auto loadBlock = [&](const std::vector<float> &plane, std::size_t x0, std::size_t y0) {
-        for (std::size_t y = 0; y < 8; ++y) {
-            for (std::size_t x = 0; x < 8; ++x) {
-                block[y * 8 + x] = plane[(y0 + y) * paddedW + x0 + x] - 128.0f;
-            }
-        }
-    };
-    // 2x2 average for subsampled chroma.
-    const auto loadSubsampled = [&](const std::vector<float> &plane, std::size_t x0, std::size_t y0) {
-        for (std::size_t y = 0; y < 8; ++y) {
-            for (std::size_t x = 0; x < 8; ++x) {
-                const std::size_t i = (y0 + 2 * y) * paddedW + x0 + 2 * x;
-                block[y * 8 + x] = (plane[i] + plane[i + 1] + plane[i + paddedW] + plane[i + paddedW + 1]) * 0.25f - 128.0f;
-            }
-        }
-    };
     for (std::size_t my = 0; my < paddedH; my += mcu) {
+        convertRows(my);
         for (std::size_t mx = 0; mx < paddedW; mx += mcu) {
             for (std::size_t by = 0; by < mcu; by += 8) {
                 for (std::size_t bx = 0; bx < mcu; bx += 8) {
-                    loadBlock(planes[0], mx + bx, my + by);
-                    fdctQuantize(block, lumQ, coef);
+                    fdctQuantize(planes[0].data() + by * paddedW + mx + bx, paddedW, lumDivisors, coef);
                     encodeBlock(w, coef, predictors[0], dcLum, acLum);
                 }
             }
+            const std::size_t cx = options.subsampleChroma ? mx / 2 : mx;
             for (std::size_t c = 1; c < 3; ++c) {
-                if (options.subsampleChroma) {
-                    loadSubsampled(planes[c], mx, my);
-                } else {
-                    loadBlock(planes[c], mx, my);
-                }
-                fdctQuantize(block, chromQ, coef);
+                fdctQuantize(planes[c].data() + cx, chromaW, chromDivisors, coef);
                 encodeBlock(w, coef, predictors[c], dcChrom, acChrom);
             }
         }

@@ -56,26 +56,37 @@ std::uint32_t adler32(Span<const std::byte> data, std::uint32_t previous) noexce
     std::size_t n = data.size();
     while (n > 0) {
         const std::size_t block = n < kBlock ? n : kBlock;
-        std::size_t i = 0;
-        // Sixteen bytes a step (kBlock is a multiple of 16): over them a
-        // gains their sum and b gains 16 a + (16 - k) p[k], the same totals
-        // as byte by byte, but without the chain from one byte to the next.
-        for (; i + 16 <= block; i += 16) {
-            std::uint32_t sum = 0;
-            std::uint32_t weighted = 0;
-            for (std::uint32_t k = 0; k < 16; ++k) {
-                sum += p[i + k];
-                weighted += (16u - k) * p[i + k];
+        const std::size_t steps = block / 16;
+        // Sixteen columns: column k's sum of the bytes at k mod 16, and the
+        // sum of those sums after each step (lane by lane: the loops
+        // vectorise). A byte at step s of m, column k, adds 16 (m - s) - k
+        // to b, which is 16 run[k] - k col[k] summed.
+        std::array<std::uint32_t, 16> col{};
+        std::array<std::uint32_t, 16> run{};
+        for (std::size_t s = 0; s < steps; ++s) {
+            const std::uint8_t *q = p + s * 16;
+            for (std::size_t k = 0; k < 16; ++k) {
+                col[k] += q[k];
+                run[k] += col[k];
             }
-            b += 16u * a + weighted;
-            a += sum;
         }
-        for (; i < block; ++i) {
-            a += p[i];
-            b += a;
+        // At most 347 steps: col below 2^17 and run below 2^25; the totals
+        // in 64 bits.
+        std::uint64_t sum = 0;
+        std::uint64_t weighted = 0;
+        for (std::size_t k = 0; k < 16; ++k) {
+            sum += col[k];
+            weighted += 16u * std::uint64_t{run[k]} - k * std::uint64_t{col[k]};
         }
-        a %= kMod;
-        b %= kMod;
+        const std::size_t whole = steps * 16;
+        std::uint64_t b64 = b + std::uint64_t{whole} * a + weighted;
+        std::uint64_t a64 = a + sum;
+        for (std::size_t i = whole; i < block; ++i) {
+            a64 += p[i];
+            b64 += a64;
+        }
+        a = static_cast<std::uint32_t>(a64 % kMod);
+        b = static_cast<std::uint32_t>(b64 % kMod);
         p += block;
         n -= block;
     }

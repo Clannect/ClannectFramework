@@ -68,6 +68,8 @@ Clannect Capture, and all of it is general-purpose. Before 1.0, the API may chan
 
 - `Timeline::setGroupsMoveTogether(bool)` is replaced by `Timeline::setLinking(Linking)`.
 - A `Dropdown` keeps an accessible name that the application gave it. Choosing an item no longer renames it.
+- `encodeJpeg` and `zlibCompress` (and so `encodePng`) produce different bytes from 0.2.1 for the same input.
+  The output is as valid as before, at the same size and quality.
 
 ## Faster
 
@@ -171,10 +173,40 @@ Clannect Capture, and all of it is general-purpose. Before 1.0, the API may chan
 - **SHA-256 uses the CPU's SHA instructions when it has them** (x86-64 with SHA-NI, checked once at run
   time; the portable rounds otherwise). 1 MB hashes in 0.52 ms instead of 3.3 ms; Qt takes 0.49 ms.
 
-- **UTF-8 ↔ UTF-16 conversion is 4× faster.** ASCII runs have a tight loop of their own, the common
-  2- and 3-byte characters are decoded inline, and the output is sized once. 1 MB of mixed text converts in
-  0.60 ms (was 2.6 ms; Qt 0.44 ms) and back in 0.44 ms (was 1.9 ms; Qt 0.30 ms). Errors are reported at
-  the same offsets as before.
+- **UTF-8 ↔ UTF-16 conversion is 5× faster.** ASCII runs go eight bytes (or four units) at a time, all
+  2-, 3- and 4-byte characters are decoded inline, and the output is sized once. UTF-16 → UTF-8 converts
+  through a scratch buffer kept per thread (at most 3 MiB, for text up to 1M units) and copies out the exact
+  result. 1 MB of mixed text converts in 0.46 ms (was 2.6 ms; Qt 0.44 ms) and back in 0.35 ms (was 1.9 ms;
+  Qt 0.32 ms). Errors are reported at the same offsets as before.
+
+- **Large paint jobs use up to four threads.** A fill, gradient or image draw that covers 256k pixels or
+  more is split into bands of rows: the calling thread and up to three workers, started once and kept. Smaller
+  jobs, and a large one while another thread is already painting, stay on one thread. The pixels are
+  byte-identical. `cfw-gfx` now links the platform's thread library.
+
+- **Image sampling and radial gradients use AVX2 when the CPU has it** (checked once at run time; SSE2
+  otherwise): eight pixels a step. With the threads, a 1080p image drawn at 720p went from 2.57 ms to
+  0.38 ms (Qt 1.0 ms), a 512² rotated image from 2.45 to 0.35 ms (Qt 0.42 ms), and 1440×900 gradients
+  from 0.87 to 0.32 ms (diagonal; Qt 0.35 ms) and 2.65 to 0.76 ms (radial; Qt 0.87 ms). The pixels are
+  byte-identical to the SSE2 and scalar paths, compared over 600 random draws.
+
+- **JPEG encoding is 4.6× faster.** The DCT is the float AAN one, with its scaling folded into the
+  quantisation; colour conversion and 4:2:0 subsampling run over strips of rows; the entropy coder finds
+  nonzero coefficients with a bit mask and writes 32 bits at a time. A 1080p photo encodes in 5.6 ms (was
+  26 ms; Qt 4.2 ms). The files' bytes differ from before, at the same size and quality.
+
+- **Deflate is 2× faster**, with zlib's per-level search limits and lazy matching, 4-byte hashing, and
+  matches compared 8 bytes at a time. 1 MB of text at level 6 compresses in 3.7 ms (was 7.65 ms; zlib
+  3.2 ms), and a 1080p PNG encodes in 149 ms (was 390 ms; Qt 108 ms). The streams differ from before; zlib
+  reads them.
+
+- **Inflate decodes most symbols from one table lookup** in a fast loop with one refill a symbol, and
+  Adler-32 sums 16 columns per block: 1 MB of zlib text inflates in 0.49 ms (was 0.71 ms; Qt 0.33 ms).
+
+- **PNG and JPEG decoding are faster, with identical output.** PNG unfilters with a branch-free Paeth
+  predictor and loops per pixel size, and copies 8-bit RGBA rows straight through: 1080p in 15.7 ms (was
+  25 ms; Qt 14.9 ms). JPEG converts colour in integers, refills its bit buffer 8 bytes at a time when it
+  can, and upsamples in loops the compiler vectorises: 1080p in 8.6 ms (was 10.1 ms; Qt 5.4 ms).
 
 ## Fixed
 

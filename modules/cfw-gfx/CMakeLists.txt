@@ -14,6 +14,9 @@ cfw_add_module(cfw-gfx
         cfw-image
         cfw-text
 )
+# Large paint jobs are shared out between threads (std::thread).
+find_package(Threads REQUIRED)
+target_link_libraries(cfw-gfx PRIVATE Threads::Threads)
 
 # Tests (only when CFW builds them: not as a subproject).
 if(CFW_BUILD_TESTS)

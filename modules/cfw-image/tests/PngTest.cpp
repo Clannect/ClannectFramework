@@ -214,13 +214,15 @@ void damagedFilesFailCleanly() {
     const Result<Image> r = decodePng(tooMuch);
     check(!r && r.error().code() == ErrorCode::Corrupt, "more image data than the header allows");
 
+    // Flips before IEND: damage there (say "IEND" made the ancillary "iEND",
+    // dropped) leaves the file without its IEND, which decodes as above.
     std::mt19937 rng(11);
     int survived = 0;
     for (int i = 0; i < 3000; ++i) {
         std::vector<std::byte> damaged = png;
         const int flips = 1 + static_cast<int>(rng() % 4);
         for (int k = 0; k < flips; ++k) {
-            damaged[8 + rng() % (damaged.size() - 8)] ^= static_cast<std::byte>(1u << (rng() % 8));
+            damaged[8 + rng() % (damaged.size() - 8 - 12)] ^= static_cast<std::byte>(1u << (rng() % 8));
         }
         survived += decodePng(damaged) ? 1 : 0;
     }
