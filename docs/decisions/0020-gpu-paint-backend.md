@@ -39,7 +39,9 @@ video preview, drawing waveforms and blending large areas, which a GPU does almo
 
 ## Not yet
 
-- Video frames upload as RGBA textures every frame. Decoding to YUV and converting in the shader would cut
-  the decoder's work and pipe bandwidth; it needs a planar-image primitive.
+- ~~Video frames upload as RGBA textures every frame.~~ Done (2026-12-10): `YuvImage` (NV12) and
+  `PaintBackend::drawYuvImage`. The GPU uploads the Y plane as R8 and the UV plane as RG8 and converts in
+  the image shader (BT.601 limited range, the same integer constants as the CPU's `toImage()`). A 1440×810
+  frame takes 1.06 ms to upload and draw, against 2.33 ms as RGBA.
 - Windows uses the same code through `GlContextWgl` but has not been measured. macOS's OpenGL works, but
   Metal would be the long-term backend there.
