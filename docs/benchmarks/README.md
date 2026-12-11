@@ -85,21 +85,23 @@ about 2 threads and CFW uses one; by CPU time, CFW is ahead on more rows. Lower 
 | JSON parse / write, 5 MB | 22.1 / 18.1 ms | 34.5 / 51.4 ms |
 | UTF-8 → UTF-16 / back, 1 MB mixed | 0.60 / 0.44 ms | 0.44 / 0.30 ms |
 | SHA-256, 1 MB | 0.52 ms | 0.49 ms |
-| Base64 encode / decode, 1 MB | 0.86 / 0.64 ms | 0.49 / 8.9 ms |
+| Base64 encode / decode, 1 MB | 0.35 / 0.69 ms | 0.52 / 9.3 ms |
 | Signal to 3 slots, ×1000 | 6.4 µs | 49.5 µs |
-| 10,000 rounded rectangles | 96 ms | 121 ms |
+| 10,000 rectangles / rounded rectangles | 40 / 99 ms | 36 / 125 ms |
 | 10,000 lines, width 2 | 70 ms | 123 ms |
-| Gradient 1440×900: vertical / diagonal / radial | 0.10 / 1.27 / 2.92 ms | 0.13 / 0.35 / 0.90 ms |
-| 1080p image drawn at 720p / 512² rotated | 2.66 / 2.83 ms | 1.07 / 0.56 ms |
+| Gradient 1440×900: vertical / diagonal / radial | 0.11 / 0.87 / 2.65 ms | 0.13 / 0.33 / 0.80 ms |
+| 1080p image drawn at 720p / 512² rotated | 2.57 / 2.45 ms | 0.96 / 0.46 ms |
+| 1080p photo halved (Box) | 1.3 ms | 0.41 ms (5 threads) |
+| zlib inflate, 1 MB of text | 0.71 ms | 0.34 ms |
 | 2,000 labels laid out / drawn | 9.8 / 8.9 ms | 20.3 / 11.3 ms |
 | 20 paragraphs wrapped / drawn | 1.68 / 1.98 ms | 1.86 / 2.54 ms |
 
+Over all 29 benchmarks, CFW is 1.21× faster by CPU time (geometric mean) and wins 14.
+
 Still slower than Qt:
 - the codecs (PNG, JPEG) and zlib, by 1.6–6×;
-- resizing an image, by 41× in wall time (Qt threads it and uses a box filter);
-- plain rectangles, by 1.4×;
-- the transformed images and diagonal and radial gradients, by 1.3–2.4× in CPU time. Qt uses AVX2 and
-  fixed point for these.
+- radial gradients and transformed images, by 1.2–2.4× in CPU time (Qt uses AVX2 and fixed point);
+- UTF-8 ↔ UTF-16, by about 1.4×.
 
 ### Networking (`cfw-bench-net`)
 

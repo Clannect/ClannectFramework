@@ -145,6 +145,29 @@ Clannect Capture, and all of it is general-purpose. Before 1.0, the API may chan
   The output is unchanged: `ShaperTest` (against HarfBuzz) and the Unicode line-break and bidi conformance
   tests pass as before.
 
+- **Halving an image (and other whole-factor Box shrinks) is 22× faster.** `resizeImage` with
+  `ResizeFilter::Box` and whole factors in both axes works on the bytes directly, in exact integer
+  means, instead of through float copies of the whole image. The half-size case of opaque rows has a
+  loop of its own. A 1080p photo halves in 0.78 ms (was 17.2 ms). Opaque images, and power-of-two
+  factors, give the same bytes as before. Elsewhere a pixel can differ by one, only where the float path
+  rounded a tie wrongly.
+
+- **Translucent rectangles on whole pixels blend without coverage:** 10,000 of them went from 51 to 40 ms
+  (Qt: 36 ms).
+
+- **Opaque gradients over whole-pixel rectangles are written straight in,** and a linear gradient finds
+  its table index for two pixels at a time. A 1440×900 diagonal gradient went from 1.27 ms to 0.87 ms.
+  The pixels are byte-identical.
+
+- **Rotated images check the coordinate range once a row,** and skip clamping when all four texels are
+  inside: 2.83 → 2.45 ms for a 512×512 image.
+
+- **Base64 encoding is 2.5× faster** (a two-character table, the output sized once): 1 MB in 0.35 ms
+  (was 0.86 ms; Qt 0.52 ms).
+
+- **Inflate refills its bit buffer eight bytes at a time and copies matches 8 bytes at a time.** Adler-32
+  adds sixteen bytes a step. 1 MB of zlib text inflates in 0.71 ms (was 0.80 ms).
+
 - **SHA-256 uses the CPU's SHA instructions when it has them** (x86-64 with SHA-NI, checked once at run
   time; the portable rounds otherwise). 1 MB hashes in 0.52 ms instead of 3.3 ms; Qt takes 0.49 ms.
 

@@ -88,6 +88,7 @@ private:
     std::array<std::uint8_t, 1024 * 4> m_gradient{};
     std::vector<GradientStop> m_gradientStops; // what m_gradient was built from
     bool m_gradientBuilt = false;
+    bool m_gradientOpaque = false; // every entry of m_gradient has alpha 255
 };
 
 } // namespace cfw

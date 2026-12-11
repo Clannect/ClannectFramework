@@ -239,6 +239,31 @@ void blendSolidOver(std::uint8_t *d, const std::uint8_t *s, const std::uint8_t *
     }
 }
 
+// One solid colour, source-over, over `count` fully covered pixels: what
+// blendSolidOver does with coverage 255 (colour times 255 is the colour),
+// without the coverage.
+void blendSolidFull(std::uint8_t *d, const std::uint8_t *s, int count) {
+    std::uint32_t src;
+    std::memcpy(&src, s, 4);
+    const std::uint32_t srcAlpha = s[3];
+    int i = 0;
+#ifdef CFW_GFX_SSE2
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i src16 = _mm_unpacklo_epi8(_mm_set1_epi32(static_cast<int>(src)), zero);
+    const __m128i keep = _mm_set1_epi16(static_cast<short>(255 - srcAlpha));
+    for (; i + 4 <= count; i += 4) {
+        std::uint8_t *p = d + static_cast<std::size_t>(i) * 4u;
+        const __m128i dst = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+        const __m128i lo = _mm_add_epi16(src16, mul255x8(_mm_unpacklo_epi8(dst, zero), keep));
+        const __m128i hi = _mm_add_epi16(src16, mul255x8(_mm_unpackhi_epi8(dst, zero), keep));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(p), _mm_packus_epi16(lo, hi));
+    }
+#endif
+    for (; i < count; ++i) {
+        blendSolidOverPixel(d + static_cast<std::size_t>(i) * 4u, src, srcAlpha, 255);
+    }
+}
+
 // A glyph mask (or any coverage block) of one solid colour, source-over,
 // straight into the target: the text case, row by row without a call
 // through the blend table.
@@ -400,6 +425,9 @@ struct RasterPaintBackend::Source {
     // Linear, affine, and the same t along a row (a vertical gradient, say):
     // each product in t's x-step is exactly zero.
     bool rowConstant = false;
+    // A gradient whose every colour is opaque (affine: every pixel from the
+    // table): over full coverage it replaces what is there.
+    bool opaque = false;
     // Radial: focal f, centre - focal cd, radius r, a = cd.cd - r^2.
     double fx = 0, fy = 0, cdx = 0, cdy = 0, a = 0;
     bool degenerate = false;
@@ -477,6 +505,10 @@ void RasterPaintBackend::buildGradientTable(const Brush &brush) {
             m_gradient[i * 4 + j] = unitToByte(c[j]);
         }
     }
+    m_gradientOpaque = true;
+    for (std::size_t i = 3; i < m_gradient.size(); i += 4) {
+        m_gradientOpaque = m_gradientOpaque && m_gradient[i] == 255;
+    }
 }
 
 bool RasterPaintBackend::makeSource(const Brush &brush, const Transform2D &brushTransform, Source &source) {
@@ -496,6 +528,7 @@ bool RasterPaintBackend::makeSource(const Brush &brush, const Transform2D &brush
         source.affine = inverse->isAffine();
         source.spread = brush.spread();
         buildGradientTable(brush);
+        source.opaque = m_gradientOpaque && source.affine;
         if (brush.kind() == Brush::Kind::LinearGradient) {
             source.kind = SourceKind::Linear;
             source.sx = brush.start().x;
@@ -557,6 +590,17 @@ void RasterPaintBackend::fillPath(const PainterPath &path, const Transform2D &tr
                 streamFence(largeFill(y1 - y0, x1 - x0));
                 return;
             }
+            // A translucent colour over what is there: blended row by row,
+            // with no coverage to apply.
+            if (source.kind == SourceKind::Solid && opacity == 256 && clipMask() == nullptr &&
+                state.blend == BlendMode::SourceOver) {
+                std::uint8_t *row = m_target.pixels().data() + static_cast<std::size_t>(y0) * m_target.stride() +
+                                    static_cast<std::size_t>(x0) * 4u;
+                for (int y = y0; y < y1; ++y, row += m_target.stride()) {
+                    blendSolidFull(row, source.color.data(), x1 - x0);
+                }
+                return;
+            }
             // A gradient with one colour per row (a top-to-bottom one): each
             // opaque row written as that colour, the rest blended.
             const bool replaces = opacity == 256 && clipMask() == nullptr &&
@@ -577,6 +621,17 @@ void RasterPaintBackend::fillPath(const PainterPath &path, const Transform2D &tr
                     }
                 }
                 streamFence(large);
+                return;
+            }
+            // An opaque gradient: its pixels are the result (source-over of
+            // an opaque colour at full coverage is that colour), fetched
+            // straight into the target.
+            if (source.opaque && replaces && (source.kind == SourceKind::Linear || source.kind == SourceKind::Radial)) {
+                std::uint8_t *row = m_target.pixels().data() + static_cast<std::size_t>(y0) * m_target.stride() +
+                                    static_cast<std::size_t>(x0) * 4u;
+                for (int y = y0; y < y1; ++y, row += m_target.stride()) {
+                    fetch(source, y, x0, x1 - x0, row);
+                }
                 return;
             }
             for (int y = y0; y < y1; ++y) {
@@ -715,7 +770,21 @@ void RasterPaintBackend::fetch(const Source &s, int y, int x, int count, std::ui
         const double last = x0 + step * count;
         if (std::isfinite(x0) && std::isfinite(step) && std::abs(x0) < 1e9 && std::abs(last) < 1e9) {
             const std::uint8_t *table = m_gradient.data();
-            for (int i = 0; i < count; ++i) {
+            int i = 0;
+#ifdef CFW_GFX_SSE2
+            // Two at a time: the same products and sums; max/min then
+            // truncation is the clamp below.
+            const __m128d x0v = _mm_set1_pd(x0), stepv = _mm_set1_pd(step), lowest = _mm_setzero_pd(),
+                          highest = _mm_set1_pd(1023.0);
+            for (; i + 2 <= count; i += 2) {
+                const __m128d at = _mm_add_pd(x0v, _mm_mul_pd(_mm_set_pd(i + 1, i), stepv));
+                const __m128i k = _mm_cvttpd_epi32(_mm_min_pd(_mm_max_pd(at, lowest), highest));
+                const int k0 = _mm_cvtsi128_si32(k), k1 = _mm_cvtsi128_si32(_mm_srli_si128(k, 4));
+                std::memcpy(out + static_cast<std::size_t>(i) * 4u, table + static_cast<std::size_t>(k0) * 4u, 4);
+                std::memcpy(out + static_cast<std::size_t>(i + 1) * 4u, table + static_cast<std::size_t>(k1) * 4u, 4);
+            }
+#endif
+            for (; i < count; ++i) {
                 const double at = x0 + step * i;
                 const int k = at <= 0.0 ? 0 : at >= 1023.0 ? 1023 : static_cast<int>(at); // as gradientIndex's Pad
                 std::memcpy(out + static_cast<std::size_t>(i) * 4u, table + static_cast<std::size_t>(k) * 4u, 4);
@@ -787,9 +856,14 @@ void RasterPaintBackend::fetch(const Source &s, int y, int x, int count, std::ui
             }
             n = 0;
         };
+        // The row's ends finite and in range: every pixel between is too
+        // (u and v step evenly), so no pixel needs the check.
+        const double uEnd = u + du * count, vEnd = v + dv * count;
+        const bool rowSafe = std::isfinite(u) && std::isfinite(v) && std::isfinite(uEnd) && std::isfinite(vEnd) &&
+                             std::abs(u) < 1e8 && std::abs(v) < 1e8 && std::abs(uEnd) < 1e8 && std::abs(vEnd) < 1e8;
         for (int i = 0; i < count; ++i, u += du, v += dv) {
             std::uint8_t *o = out + static_cast<std::size_t>(i) * 4u;
-            if (!std::isfinite(u) || !std::isfinite(v) || std::abs(u) > 1e9 || std::abs(v) > 1e9) {
+            if (!rowSafe && (!std::isfinite(u) || !std::isfinite(v) || std::abs(u) > 1e9 || std::abs(v) > 1e9)) {
                 std::memset(o, 0, 4);
                 continue;
             }
@@ -802,11 +876,21 @@ void RasterPaintBackend::fetch(const Source &s, int y, int x, int count, std::ui
             iy -= fyd < static_cast<double>(iy) ? 1 : 0;
             fxs[n] = static_cast<std::uint32_t>((fxd - static_cast<double>(ix)) * 256.0);
             fys[n] = static_cast<std::uint32_t>((fyd - static_cast<double>(iy)) * 256.0);
-            const int ax = cx(ix), bx = cx(ix + 1), ay = cy(iy), by = cy(iy + 1);
-            texels[n][0] = load(ax, ay);
-            texels[n][1] = load(bx, ay);
-            texels[n][2] = load(ax, by);
-            texels[n][3] = load(bx, by);
+            if (ix >= s.x0 && ix + 1 < s.x1 && iy >= s.y0 && iy + 1 < s.y1) {
+                // All four inside: no clamping or wrapping (they would
+                // change nothing), one address.
+                const std::uint8_t *p = base + static_cast<std::size_t>(iy) * stride + static_cast<std::size_t>(ix) * 4u;
+                std::memcpy(&texels[n][0], p, 4);
+                std::memcpy(&texels[n][1], p + 4, 4);
+                std::memcpy(&texels[n][2], p + stride, 4);
+                std::memcpy(&texels[n][3], p + stride + 4, 4);
+            } else {
+                const int ax = cx(ix), bx = cx(ix + 1), ay = cy(iy), by = cy(iy + 1);
+                texels[n][0] = load(ax, ay);
+                texels[n][1] = load(bx, ay);
+                texels[n][2] = load(ax, by);
+                texels[n][3] = load(bx, by);
+            }
             dest[n++] = o;
             if (n == 2) {
                 flush();

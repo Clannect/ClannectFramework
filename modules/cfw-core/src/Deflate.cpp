@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <bit>
 #include <cstring>
 #include <queue>
 
@@ -40,6 +41,19 @@ public:
         : m_data(reinterpret_cast<const std::uint8_t *>(data.data())), m_size(data.size()) {}
 
     void refill() noexcept {
+        if constexpr (std::endian::native == std::endian::little) {
+            // Eight bytes at once (as libdeflate): whole bytes fill the
+            // buffer to 56 or more bits. The part of the next byte that also
+            // lands above them is the same bits the next refill ORs in.
+            if (m_count < 64 && m_size >= 8 && m_pos <= m_size - 8) {
+                std::uint64_t word;
+                std::memcpy(&word, m_data + m_pos, 8);
+                m_bits |= word << m_count;
+                m_pos += (63 - m_count) >> 3;
+                m_count |= 56;
+                return;
+            }
+        }
         while (m_count <= 56) {
             const std::uint64_t byte = m_pos < m_size ? m_data[m_pos] : 0u;
             ++m_pos;
@@ -221,6 +235,7 @@ public:
         return true;
     }
     void put(std::uint8_t byte) noexcept { m_data[m_size++] = static_cast<std::byte>(byte); }
+    [[nodiscard]] std::size_t room() const noexcept { return m_data.size() - m_size; }
     void append(const std::uint8_t *bytes, std::size_t n) noexcept {
         std::memcpy(m_data.data() + m_size, bytes, n);
         m_size += n;
@@ -231,6 +246,13 @@ public:
         const std::byte *from = out - distance;
         if (distance >= length) {
             std::memcpy(out, from, length);
+        } else if (distance >= 8 && room() >= length + 8) {
+            // Overlapping, but at least 8 apart: 8 bytes at a time, each
+            // chunk's source already written (the last may run a little
+            // past the end, inside the buffer, and is overwritten later).
+            for (std::size_t i = 0; i < length; i += 8) {
+                std::memcpy(out + i, from + i, 8);
+            }
         } else {
             for (std::size_t i = 0; i < length; ++i) {
                 out[i] = from[i];
@@ -346,7 +368,7 @@ Result<void> inflateBlock(BitReader &in, Output &out, const Huffman &literals, c
             return corrupt("invalid literal/length code");
         }
         if (sym < 256) {
-            if (!out.reserve(1)) {
+            if (out.room() == 0 && !out.reserve(1)) {
                 return Error(ErrorCode::LimitExceeded, "deflate: output exceeds the limit");
             }
             out.put(static_cast<std::uint8_t>(sym));

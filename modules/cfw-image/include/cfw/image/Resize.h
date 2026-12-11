@@ -24,8 +24,12 @@ enum class ResizeFilter : std::uint8_t {
 // target size, LimitExceeded if the target (or the working buffer) breaks
 // `limits`, and OutOfMemory if an allocation fails.
 //
-// Threads: any. Allocates: the result and one float working buffer of
-// min(width x source height, source width x height) pixels.
+// Box shrinking by whole factors in both axes (half size, a third...) works
+// on the bytes directly, in exact integer means.
+//
+// Threads: any. Allocates: the result and, except for that Box case, one
+// float working buffer of min(width x source height, source width x height)
+// pixels.
 [[nodiscard]] Result<Image> resizeImage(const Image &source, std::uint32_t width, std::uint32_t height,
                                         ResizeFilter filter = ResizeFilter::Bilinear, const ImageLimits &limits = {});
 

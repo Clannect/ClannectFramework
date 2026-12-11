@@ -22,6 +22,18 @@ constexpr std::array<std::int8_t, 256> makeDecodeTable() {
 
 constexpr std::array<std::int8_t, 256> kDecode = makeDecodeTable();
 
+// Every 12 bits of input as its two output characters: half the lookups.
+constexpr std::array<char, 8192> makePairTable() {
+    std::array<char, 8192> table{};
+    for (int v = 0; v < 4096; ++v) {
+        table[static_cast<std::size_t>(v) * 2] = kAlphabet[v >> 6];
+        table[static_cast<std::size_t>(v) * 2 + 1] = kAlphabet[v & 63];
+    }
+    return table;
+}
+
+constexpr std::array<char, 8192> kPairs = makePairTable();
+
 Error invalid(const char *message, std::size_t offset) {
     return Error(ErrorCode::ParseError, message).with("offset", std::to_string(offset));
 }
@@ -29,29 +41,33 @@ Error invalid(const char *message, std::size_t offset) {
 } // namespace
 
 String base64Encode(Span<const std::byte> data) {
-    String out;
-    out.reserve((data.size() + 2) / 3 * 4);
+    const std::size_t n = data.size();
+    String out((n + 2) / 3 * 4, '\0');
+    char *o = out.data();
+    const auto *p = reinterpret_cast<const std::uint8_t *>(data.data());
     std::size_t i = 0;
-    const auto at = [&](std::size_t k) { return std::to_integer<std::uint32_t>(data[k]); };
-    for (; i + 3 <= data.size(); i += 3) {
-        const std::uint32_t v = at(i) << 16 | at(i + 1) << 8 | at(i + 2);
-        out += kAlphabet[v >> 18 & 63];
-        out += kAlphabet[v >> 12 & 63];
-        out += kAlphabet[v >> 6 & 63];
-        out += kAlphabet[v & 63];
+    for (; i + 3 <= n; i += 3, o += 4) {
+        const std::uint32_t v = static_cast<std::uint32_t>(p[i]) << 16 | static_cast<std::uint32_t>(p[i + 1]) << 8 | p[i + 2];
+        const char *hi = kPairs.data() + (v >> 12) * 2;
+        const char *lo = kPairs.data() + (v & 0xFFFu) * 2;
+        o[0] = hi[0];
+        o[1] = hi[1];
+        o[2] = lo[0];
+        o[3] = lo[1];
     }
-    const std::size_t rest = data.size() - i;
+    const std::size_t rest = n - i;
     if (rest == 1) {
-        const std::uint32_t v = at(i) << 16;
-        out += kAlphabet[v >> 18 & 63];
-        out += kAlphabet[v >> 12 & 63];
-        out += "==";
+        const std::uint32_t v = static_cast<std::uint32_t>(p[i]) << 16;
+        o[0] = kAlphabet[v >> 18 & 63];
+        o[1] = kAlphabet[v >> 12 & 63];
+        o[2] = '=';
+        o[3] = '=';
     } else if (rest == 2) {
-        const std::uint32_t v = at(i) << 16 | at(i + 1) << 8;
-        out += kAlphabet[v >> 18 & 63];
-        out += kAlphabet[v >> 12 & 63];
-        out += kAlphabet[v >> 6 & 63];
-        out += '=';
+        const std::uint32_t v = static_cast<std::uint32_t>(p[i]) << 16 | static_cast<std::uint32_t>(p[i + 1]) << 8;
+        o[0] = kAlphabet[v >> 18 & 63];
+        o[1] = kAlphabet[v >> 12 & 63];
+        o[2] = kAlphabet[v >> 6 & 63];
+        o[3] = '=';
     }
     return out;
 }

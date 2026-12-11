@@ -56,7 +56,21 @@ std::uint32_t adler32(Span<const std::byte> data, std::uint32_t previous) noexce
     std::size_t n = data.size();
     while (n > 0) {
         const std::size_t block = n < kBlock ? n : kBlock;
-        for (std::size_t i = 0; i < block; ++i) {
+        std::size_t i = 0;
+        // Sixteen bytes a step (kBlock is a multiple of 16): over them a
+        // gains their sum and b gains 16 a + (16 - k) p[k], the same totals
+        // as byte by byte, but without the chain from one byte to the next.
+        for (; i + 16 <= block; i += 16) {
+            std::uint32_t sum = 0;
+            std::uint32_t weighted = 0;
+            for (std::uint32_t k = 0; k < 16; ++k) {
+                sum += p[i + k];
+                weighted += (16u - k) * p[i + k];
+            }
+            b += 16u * a + weighted;
+            a += sum;
+        }
+        for (; i < block; ++i) {
             a += p[i];
             b += a;
         }
