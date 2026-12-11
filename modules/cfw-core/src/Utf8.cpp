@@ -1,8 +1,16 @@
 #include "cfw/core/Utf8.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <vector>
+
+// x86-64 with GCC or Clang: AVX2 for leading ASCII when the CPU has it,
+// chosen at run time (CFW's own code through the compiler's intrinsics).
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define CFW_UTF_AVX2 1
+#endif
 
 namespace cfw {
 
@@ -23,6 +31,87 @@ bool isSurrogate(char32_t cp) noexcept { return cp >= 0xD800u && cp <= 0xDFFFu; 
 std::uint8_t invalidLength(StringView text, std::size_t offset, std::size_t validPrefix) noexcept {
     const std::size_t n = validPrefix == 0 ? 1 : validPrefix;
     return static_cast<std::uint8_t>(offset + n <= text.size() ? n : text.size() - offset);
+}
+
+// The ASCII at the start of a text is converted 32 at a time (AVX2) before
+// the main loop, which then starts at the first other character. Only there:
+// in the main loop the check costs mixed text more than it saves.
+#ifdef CFW_UTF_AVX2
+bool hasAvx2() noexcept {
+    static const bool yes = [] {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") != 0;
+    }();
+    return yes;
+}
+
+__attribute__((target("avx2"))) std::size_t leadingAsciiAvx2(const unsigned char *p, std::size_t n, char16_t *o) {
+    std::size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256i bytes = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + i));
+        if (_mm256_movemask_epi8(bytes) != 0) {
+            break;
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(o + i), _mm256_cvtepu8_epi16(_mm256_castsi256_si128(bytes)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(o + i + 16), _mm256_cvtepu8_epi16(_mm256_extracti128_si256(bytes, 1)));
+    }
+    return i;
+}
+
+// Narrows leading ASCII units to `o`, 32 at a time, stopping at the first
+// block of 32 with any other unit.
+__attribute__((target("avx2"))) std::size_t narrowLeadingAsciiAvx2(const char16_t *t, std::size_t n, char *o) {
+    const __m256i mask = _mm256_set1_epi16(static_cast<short>(0xFF80));
+    std::size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(t + i));
+        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(t + i + 16));
+        if (_mm256_testz_si256(_mm256_or_si256(a, b), mask) == 0) {
+            break;
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(o + i), _mm256_permute4x64_epi64(_mm256_packus_epi16(a, b), 0xD8));
+    }
+    return i;
+}
+#endif
+
+std::size_t leadingAscii(const unsigned char *p, std::size_t n, char16_t *o) noexcept {
+#ifdef CFW_UTF_AVX2
+    if (hasAvx2()) {
+        return leadingAsciiAvx2(p, n, o);
+    }
+#endif
+    (void)p;
+    (void)n;
+    (void)o;
+    return 0;
+}
+
+// Narrows the leading ASCII units of `t` to `o` and returns how many: 32 at
+// a time with AVX2, then eight at a time, then one.
+std::size_t narrowLeadingAscii(const char16_t *t, std::size_t n, char *o) noexcept {
+    std::size_t i = 0;
+#ifdef CFW_UTF_AVX2
+    if (hasAvx2()) {
+        i = narrowLeadingAsciiAvx2(t, n, o);
+    }
+#endif
+    for (; i + 8 <= n; i += 8) {
+        std::uint64_t a;
+        std::uint64_t b;
+        std::memcpy(&a, t + i, 8);
+        std::memcpy(&b, t + i + 4, 8);
+        if (((a | b) & 0xFF80FF80FF80FF80u) != 0) {
+            break;
+        }
+        for (std::size_t k = 0; k < 8; ++k) {
+            o[i + k] = static_cast<char>(t[i + k]);
+        }
+    }
+    for (; i < n && t[i] < 0x80u; ++i) {
+        o[i] = static_cast<char>(t[i]);
+    }
+    return i;
 }
 
 } // namespace
@@ -159,8 +248,8 @@ Result<std::u16string> utf8ToUtf16(StringView text) {
     // At most a unit a byte: sized for that and cut down at the end, which
     // costs less than counting first.
     std::u16string out(n, u'\0');
-    char16_t *o = out.data();
-    std::size_t i = 0;
+    std::size_t i = leadingAscii(p, n, out.data());
+    char16_t *o = out.data() + i;
     while (i < n) {
         // ASCII runs: eight bytes at a time while all eight are, then a
         // tight loop of their own.
@@ -289,20 +378,34 @@ std::size_t convertUtf16(std::u16string_view text, char *const start, std::size_
 // and cut down after, which costs more than the copy. Text too long for
 // the scratch converts in place in its own string.
 std::size_t utf16ToUtf8Into(std::u16string_view text, String &out, bool strict) {
-    std::size_t written = 0;
-    if (text.size() <= kScratchUnits) {
-        thread_local std::vector<char> scratch;
-        if (scratch.size() < text.size() * 3) {
-            scratch.resize(std::max(text.size() * 3, std::size_t{4096}));
+    const std::size_t n = text.size();
+    // Text that starts with ASCII may well be all ASCII: then the result is
+    // exactly as long, and is narrowed straight into it in one pass.
+    std::size_t ascii = 0;
+    if (n >= 32 && std::all_of(text.begin(), text.begin() + 32, [](char16_t u) { return u < 0x80u; })) {
+        out.resize(n);
+        ascii = narrowLeadingAscii(text.data(), n, out.data());
+        if (ascii == n) {
+            return n;
         }
-        const std::size_t done = convertUtf16(text, scratch.data(), written, strict);
-        out.assign(scratch.data(), written);
-        return done;
+        out.resize(ascii);
     }
-    out.resize(text.size() * 3);
-    const std::size_t done = convertUtf16(text, out.data(), written, strict);
-    out.resize(written);
-    return done;
+    const std::u16string_view rest = text.substr(ascii);
+    std::size_t written = 0;
+    std::size_t done = 0;
+    if (rest.size() <= kScratchUnits) {
+        thread_local std::vector<char> scratch;
+        if (scratch.size() < rest.size() * 3) {
+            scratch.resize(std::max(rest.size() * 3, std::size_t{4096}));
+        }
+        done = convertUtf16(rest, scratch.data(), written, strict);
+        out.append(scratch.data(), written);
+    } else {
+        out.resize(ascii + rest.size() * 3);
+        done = convertUtf16(rest, out.data() + ascii, written, strict);
+        out.resize(ascii + written);
+    }
+    return ascii + done;
 }
 
 } // namespace

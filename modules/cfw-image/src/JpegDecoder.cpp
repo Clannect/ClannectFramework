@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "JpegTables.h"
+#include "Simd.h"
 #include "cfw/image/Jpeg.h"
 
 namespace cfw {
@@ -290,6 +291,45 @@ struct Component {
 };
 
 void idct(const std::int16_t *in, const std::uint16_t *q, std::uint8_t *out, std::size_t stride) noexcept;
+void idctScalar(const std::int16_t *in, const std::uint16_t *q, std::uint8_t *out, std::size_t stride) noexcept;
+void idctPaired(const std::int16_t *in, const std::uint16_t *qPaired, const std::uint16_t *q, std::uint8_t *out,
+                std::size_t stride) noexcept;
+void idctDcOnly(std::int16_t dc, std::uint16_t q, std::uint8_t *out, std::size_t stride) noexcept;
+
+// The order the AVX2 IDCT reads a block's coefficients in (index = natural
+// row * 8 + column). Its first pass works on the row pairs (0,4), (2,6),
+// (1,5) and (3,7): each pair is a run of 16, holding for every column both
+// rows' coefficients side by side, the columns in the order 0,4,1,5,2,6,3,7
+// (the order that makes the second pass cheap to set up). The DC stays at 0.
+constexpr std::array<std::uint8_t, 64> kPairedOrder = [] {
+    constexpr int run[8] = {0, 2, 1, 3, 0, 2, 1, 3};
+    constexpr int slot[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+    std::array<std::uint8_t, 64> t{};
+    for (int u = 0; u < 8; ++u) {
+        for (int v = 0; v < 8; ++v) {
+            t[static_cast<std::size_t>(u * 8 + v)] = static_cast<std::uint8_t>(run[u] * 16 + slot[v] * 2 + (u >= 4 ? 1 : 0));
+        }
+    }
+    return t;
+}();
+
+// kZigzag, landing in kPairedOrder.
+constexpr std::array<std::uint8_t, 80> kZigzagPaired = [] {
+    std::array<std::uint8_t, 80> t{};
+    for (std::size_t k = 0; k < t.size(); ++k) {
+        t[k] = kPairedOrder[kZigzag[k]];
+    }
+    return t;
+}();
+
+// Whether blocks are decoded in kPairedOrder for the AVX2 IDCT.
+bool usePairedIdct() noexcept {
+#ifdef CFW_IMAGE_X86
+    return imagesimd::hasAvx2();
+#else
+    return false;
+#endif
+}
 
 enum class ColorSpace : std::uint8_t { Gray, YCbCr, Rgb, Cmyk, Ycck };
 
@@ -299,7 +339,9 @@ struct Decoder {
     const ImageLimits &limits;
 
     std::array<std::array<std::uint16_t, 64>, 4> quant{};
+    std::array<std::array<std::uint16_t, 64>, 4> quantPaired{}; // in kPairedOrder
     std::array<bool, 4> quantDefined{};
+    const bool paired = usePairedIdct();
     std::array<HuffmanTable, 4> dcTables;
     std::array<HuffmanTable, 4> acTables;
     std::vector<Component> components;
@@ -326,7 +368,8 @@ struct Decoder {
     Result<std::size_t> readScan(const std::uint8_t *p, std::size_t length, std::size_t dataStart);
     Result<Image> finish();
 
-    void decodeBaselineBlock(EntropyReader &in, Component &c, std::int16_t *block);
+    // Returns whether the block has any AC coefficient.
+    bool decodeBaselineBlock(EntropyReader &in, Component &c, std::int16_t *block, const std::uint8_t *zigzag);
     void decodeDcFirst(EntropyReader &in, Component &c, std::int16_t *block, int al);
     static void decodeDcRefine(EntropyReader &in, std::int16_t *block, int al);
     void decodeAcFirst(EntropyReader &in, const Component &c, std::int16_t *block, int ss, int se, int al);
@@ -349,7 +392,9 @@ Result<void> Decoder::readQuant(const std::uint8_t *p, std::size_t length) {
             return corrupt("truncated quantisation table");
         }
         for (std::size_t k = 0; k < 64; ++k) {
-            quant[id][kZigzag[k]] = precision == 0 ? p[i + k] : be16(p + i + 2 * k);
+            const std::uint16_t value = precision == 0 ? p[i + k] : be16(p + i + 2 * k);
+            quant[id][kZigzag[k]] = value;
+            quantPaired[id][kZigzagPaired[k]] = value;
         }
         quantDefined[id] = true;
         i += bytes;
@@ -468,19 +513,21 @@ Result<void> Decoder::readFrame(const std::uint8_t *p, std::size_t length, unsig
     return success();
 }
 
-void Decoder::decodeBaselineBlock(EntropyReader &in, Component &c, std::int16_t *block) {
+bool Decoder::decodeBaselineBlock(EntropyReader &in, Component &c, std::int16_t *block, const std::uint8_t *zigzag) {
     const int s = in.decode(dcTables[static_cast<std::size_t>(c.dcTable)]);
     // Kept to 16 bits so a hostile file cannot overflow it.
     c.dcPredictor = static_cast<std::int16_t>(c.dcPredictor + in.receiveExtend(static_cast<unsigned>(std::min(s, 16))));
     block[0] = static_cast<std::int16_t>(c.dcPredictor);
     const HuffmanTable &ac = acTables[static_cast<std::size_t>(c.acTable)];
+    bool any = false;
     for (int k = 1; k < 64; ++k) {
         const HuffmanTable::FastAc fast = in.peekFastAc(ac);
         if (fast.length != 0) {
             in.consume(fast.length);
             k += fast.run;
             // Past 63 the padded zigzag table lands on 63, as libjpeg's does.
-            block[kZigzag[static_cast<std::size_t>(k)]] = fast.value;
+            block[zigzag[k]] = fast.value;
+            any = true;
             continue;
         }
         const int rs = in.decode(ac);
@@ -488,7 +535,8 @@ void Decoder::decodeBaselineBlock(EntropyReader &in, Component &c, std::int16_t 
         const int sz = rs & 15;
         if (sz != 0) {
             k += r;
-            block[kZigzag[static_cast<std::size_t>(k)]] = static_cast<std::int16_t>(in.receiveExtend(static_cast<unsigned>(sz)));
+            block[zigzag[k]] = static_cast<std::int16_t>(in.receiveExtend(static_cast<unsigned>(sz)));
+            any = true;
         } else {
             if (r != 15) {
                 break;
@@ -496,6 +544,7 @@ void Decoder::decodeBaselineBlock(EntropyReader &in, Component &c, std::int16_t 
             k += 15;
         }
     }
+    return any;
 }
 
 void Decoder::decodeDcFirst(EntropyReader &in, Component &c, std::int16_t *block, int al) {
@@ -678,11 +727,18 @@ Result<std::size_t> Decoder::readScan(const std::uint8_t *p, std::size_t length,
     const auto decodeBlock = [&](Component &c, std::size_t bx, std::size_t by) {
         if (!progressive) {
             scratch.fill(0);
-            decodeBaselineBlock(in, c, scratch.data());
+            const bool ac = decodeBaselineBlock(in, c, scratch.data(), paired ? kZigzagPaired.data() : kZigzag.data());
             if (bx < c.usedBlocksW && by < c.usedBlocksH) {
                 const std::size_t stride = c.blocksW * 8;
-                idct(scratch.data(), quant[static_cast<std::size_t>(c.quantTable)].data(),
-                     c.samples.data() + by * 8 * stride + bx * 8, stride);
+                const auto table = static_cast<std::size_t>(c.quantTable);
+                std::uint8_t *out = c.samples.data() + by * 8 * stride + bx * 8;
+                if (!ac) {
+                    idctDcOnly(scratch[0], quant[table][0], out, stride);
+                } else if (paired) {
+                    idctPaired(scratch.data(), quantPaired[table].data(), quant[table].data(), out, stride);
+                } else {
+                    idct(scratch.data(), quant[table].data(), out, stride);
+                }
             }
             return;
         }
@@ -830,9 +886,155 @@ void idct1d(T d0, T d1, T d2, T d3, T d4, T d5, T d6, T d7, std::array<T, 8> &ou
     out[4] = tmp13 - tmp0;
 }
 
+#ifdef CFW_IMAGE_X86
+// The same IDCT with AVX2, eight 1-D transforms at a time in 16-bit lanes.
+// Each pass is a fixed integer linear map of its eight inputs: expanded,
+// its even half (tmp10..tmp13) is a sum over the input pairs (0,4) and
+// (2,6), its odd half (tmp0..tmp3) over (1,5) and (3,7), and no coefficient
+// exceeds 11,363, so VPMADDWD (two 16-bit products summed in 32 bits)
+// computes it exactly. No partial sum exceeds 61,214 times the largest
+// input, so inputs within +-32,768 cannot overflow and the results equal the
+// 64-bit ones bit for bit. A block whose dequantised coefficients, or whose
+// first pass, fall outside that (only hostile files do) returns false.
+CFW_IMAGE_AVX2 inline __m256i pairOf(int a, int b) {
+    return _mm256_set1_epi32(static_cast<int>((static_cast<std::uint32_t>(b) << 16) | (static_cast<std::uint32_t>(a) & 0xFFFFu)));
+}
+
+// One pass. p04 holds the pairs of inputs (0,4) of eight transforms, and so
+// on; out[i] gets output i of each, rounded and shifted, in 32 bits.
+CFW_IMAGE_AVX2 inline void idctPass(__m256i p04, __m256i p26, __m256i p15, __m256i p37, int shift, __m256i *out) {
+    const __m256i round = _mm256_set1_epi32(1 << (shift - 1));
+    const __m256i sum04 = _mm256_add_epi32(_mm256_madd_epi16(p04, pairOf(8192, 8192)), round);
+    const __m256i diff04 = _mm256_add_epi32(_mm256_madd_epi16(p04, pairOf(8192, -8192)), round);
+    const __m256i tmp10 = _mm256_add_epi32(sum04, _mm256_madd_epi16(p26, pairOf(10703, 4433)));
+    const __m256i tmp13 = _mm256_add_epi32(sum04, _mm256_madd_epi16(p26, pairOf(-10703, -4433)));
+    const __m256i tmp11 = _mm256_add_epi32(diff04, _mm256_madd_epi16(p26, pairOf(4433, -10704)));
+    const __m256i tmp12 = _mm256_add_epi32(diff04, _mm256_madd_epi16(p26, pairOf(-4433, 10704)));
+    const __m256i tmp3 = _mm256_add_epi32(_mm256_madd_epi16(p15, pairOf(11363, 6437)), _mm256_madd_epi16(p37, pairOf(9633, 2260)));
+    const __m256i tmp2 = _mm256_add_epi32(_mm256_madd_epi16(p15, pairOf(9633, -11362)), _mm256_madd_epi16(p37, pairOf(-2259, -6436)));
+    const __m256i tmp1 = _mm256_add_epi32(_mm256_madd_epi16(p15, pairOf(6437, 2261)), _mm256_madd_epi16(p37, pairOf(-11362, 9633)));
+    const __m256i tmp0 = _mm256_add_epi32(_mm256_madd_epi16(p15, pairOf(2260, 9633)), _mm256_madd_epi16(p37, pairOf(-6436, -11363)));
+    const __m128i count = _mm_cvtsi32_si128(shift);
+    out[0] = _mm256_sra_epi32(_mm256_add_epi32(tmp10, tmp3), count);
+    out[7] = _mm256_sra_epi32(_mm256_sub_epi32(tmp10, tmp3), count);
+    out[1] = _mm256_sra_epi32(_mm256_add_epi32(tmp11, tmp2), count);
+    out[6] = _mm256_sra_epi32(_mm256_sub_epi32(tmp11, tmp2), count);
+    out[2] = _mm256_sra_epi32(_mm256_add_epi32(tmp12, tmp1), count);
+    out[5] = _mm256_sra_epi32(_mm256_sub_epi32(tmp12, tmp1), count);
+    out[3] = _mm256_sra_epi32(_mm256_add_epi32(tmp13, tmp0), count);
+    out[4] = _mm256_sra_epi32(_mm256_sub_epi32(tmp13, tmp0), count);
+}
+
+// `in` and `q` in kPairedOrder.
+CFW_IMAGE_AVX2 bool idctAvx2(const std::int16_t *in, const std::uint16_t *q, std::uint8_t *out, std::size_t stride) {
+    // Dequantise in 16 bits. A product fits iff its high half is the sign of
+    // its low half; a table entry above 32,767 would be read as negative, so
+    // such tables go the 64-bit way too.
+    __m256i p[4];
+    __m256i bad = _mm256_setzero_si256();
+    __m256i qAll = _mm256_setzero_si256();
+    for (int i = 0; i < 4; ++i) {
+        const __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(in + i * 16));
+        const __m256i m = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(q + i * 16));
+        const __m256i lo = _mm256_mullo_epi16(c, m);
+        bad = _mm256_or_si256(bad, _mm256_xor_si256(_mm256_mulhi_epi16(c, m), _mm256_srai_epi16(lo, 15)));
+        qAll = _mm256_or_si256(qAll, m);
+        p[i] = lo;
+    }
+    if (_mm256_testz_si256(bad, bad) == 0 || (_mm256_movemask_epi8(qAll) & static_cast<int>(0xAAAAAAAAu)) != 0) {
+        return false;
+    }
+    // Pass 1, the columns: v[r] is row r, its lanes the columns 0,4,1,5,2,6,3,7.
+    __m256i v[8];
+    idctPass(p[0], p[1], p[2], p[3], kConstBits - kPass1Bits, v);
+    // Back to 16 bits, two rows a vector: in each half, both rows' column
+    // pairs (0,4), (1,5) (low half) or (2,6), (3,7) (high half). Saturation
+    // shows as 32,767 or -32,768; either (even a true one) sends the block
+    // the 64-bit way.
+    const __m256i high = _mm256_set1_epi16(32767);
+    const __m256i low = _mm256_set1_epi16(-32768);
+    __m256i edge = _mm256_setzero_si256();
+    __m256i rows[4];
+    for (int i = 0; i < 4; ++i) {
+        const __m256i packed = _mm256_packs_epi32(v[2 * i], v[2 * i + 1]);
+        edge = _mm256_or_si256(edge, _mm256_or_si256(_mm256_cmpeq_epi16(packed, high), _mm256_cmpeq_epi16(packed, low)));
+        // Per half: row 2i's first pair, row 2i+1's, row 2i's second, row 2i+1's.
+        rows[i] = _mm256_shuffle_epi32(packed, 0xD8);
+    }
+    if (_mm256_testz_si256(edge, edge) == 0) {
+        return false;
+    }
+    // Gather each column pair across the eight rows: lanes are now rows.
+    const __m256i lo01 = _mm256_unpacklo_epi64(rows[0], rows[1]); // (0,4) | (2,6) of rows 0-3
+    const __m256i hi01 = _mm256_unpackhi_epi64(rows[0], rows[1]); // (1,5) | (3,7) of rows 0-3
+    const __m256i lo23 = _mm256_unpacklo_epi64(rows[2], rows[3]);
+    const __m256i hi23 = _mm256_unpackhi_epi64(rows[2], rows[3]);
+    // Pass 2, the rows: v[i] is output column i, its lanes the rows 0-7.
+    idctPass(_mm256_permute2x128_si256(lo01, lo23, 0x20), _mm256_permute2x128_si256(lo01, lo23, 0x31),
+             _mm256_permute2x128_si256(hi01, hi23, 0x20), _mm256_permute2x128_si256(hi01, hi23, 0x31),
+             kConstBits + kPass1Bits + 3, v);
+    // rangeLimit in 16 bits (the values are within +-8,192): y = (x + 128)
+    // mod 1024 is the sample below 256, 255 up to 639, and 0 above.
+    const __m256i centre = _mm256_set1_epi16(128);
+    const __m256i mod = _mm256_set1_epi16(1023);
+    const __m256i top = _mm256_set1_epi16(255);
+    const __m256i wrap = _mm256_set1_epi16(639);
+    __m256i w[4];
+    for (int i = 0; i < 4; ++i) {
+        const __m256i y = _mm256_and_si256(_mm256_add_epi16(_mm256_packs_epi32(v[2 * i], v[2 * i + 1]), centre), mod);
+        w[i] = _mm256_andnot_si256(_mm256_cmpgt_epi16(y, wrap), _mm256_min_epi16(y, top));
+    }
+    // Bytes: in each half, columns 0-3 (then 4-7) of rows 0-3 (low half) or
+    // 4-7 (high half), column by column. A 4x4 byte transpose per half makes
+    // each 4 bytes one row's, and interleaving the two halves' dwords whole rows.
+    const __m256i order = _mm256_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13,
+                                           2, 6, 10, 14, 3, 7, 11, 15);
+    const __m256i left = _mm256_shuffle_epi8(_mm256_packus_epi16(w[0], w[1]), order);
+    const __m256i right = _mm256_shuffle_epi8(_mm256_packus_epi16(w[2], w[3]), order);
+    const __m256i rows01 = _mm256_unpacklo_epi32(left, right); // rows 0, 1 | 4, 5
+    const __m256i rows23 = _mm256_unpackhi_epi32(left, right); // rows 2, 3 | 6, 7
+    const auto store = [&](int r, __m128i two) CFW_IMAGE_AVX2 {
+        _mm_storel_epi64(reinterpret_cast<__m128i *>(out + static_cast<std::size_t>(r) * stride), two);
+        _mm_storeh_pd(reinterpret_cast<double *>(out + static_cast<std::size_t>(r + 1) * stride), _mm_castsi128_pd(two));
+    };
+    store(0, _mm256_castsi256_si128(rows01));
+    store(2, _mm256_castsi256_si128(rows23));
+    store(4, _mm256_extracti128_si256(rows01, 1));
+    store(6, _mm256_extracti128_si256(rows23, 1));
+    return true;
+}
+#endif
+
+// A block in kPairedOrder, with its quantisation table in that order and in
+// natural order: the AVX2 IDCT, or the 64-bit one when it declines.
+void idctPaired(const std::int16_t *in, const std::uint16_t *qPaired, const std::uint16_t *q, std::uint8_t *out,
+                std::size_t stride) noexcept {
+#ifdef CFW_IMAGE_X86
+    if (idctAvx2(in, qPaired, out, stride)) {
+        return;
+    }
+#else
+    (void)qPaired;
+#endif
+    std::array<std::int16_t, 64> natural{};
+    for (std::size_t i = 0; i < 64; ++i) {
+        natural[i] = in[kPairedOrder[i]];
+    }
+    idctScalar(natural.data(), q, out, stride);
+}
+
+// A block with no AC coefficient is one value: what idctScalar gives it,
+// through its two all-zero shortcuts.
+void idctDcOnly(std::int16_t dc, std::uint16_t q, std::uint8_t *out, std::size_t stride) noexcept {
+    const std::uint8_t value = rangeLimit(descale(std::int64_t{dc} * q * (1 << kPass1Bits), kPass1Bits + 3));
+    for (std::size_t r = 0; r < 8; ++r, out += stride) {
+        std::memset(out, value, 8);
+    }
+}
+
 // jidctint.c's jpeg_idct_islow, in 64-bit arithmetic: identical results to
 // libjpeg's for every real image, and no overflow on hostile coefficients.
-void idct(const std::int16_t *in, const std::uint16_t *q, std::uint8_t *out, std::size_t stride) noexcept {
+void idctScalar(const std::int16_t *in, const std::uint16_t *q, std::uint8_t *out, std::size_t stride) noexcept {
     std::array<std::int64_t, 64> ws{};
     std::array<std::int64_t, 8> o{};
     for (std::size_t col = 0; col < 8; ++col) {
@@ -861,6 +1063,10 @@ void idct(const std::int16_t *in, const std::uint16_t *q, std::uint8_t *out, std
             out[i] = rangeLimit(descale(o[i], kConstBits + kPass1Bits + 3));
         }
     }
+}
+
+void idct(const std::int16_t *in, const std::uint16_t *q, std::uint8_t *out, std::size_t stride) noexcept {
+    idctScalar(in, q, out, stride);
 }
 
 // --- Upsampling (jdsample.c, fancy upsampling on) ----------------------------
@@ -982,9 +1188,63 @@ void yccToRgbRow(const YccTables &t, const ClampTable &clamp, const std::uint8_t
 // 2^16 taken out exactly (91881 = 2^16 + 26345, 116130 = 2^17 - 14942,
 // -46802 = -2^16 + 18734) so every product is of 16-bit numbers and every
 // sum fits 16 bits: the loop vectorises well.
+#ifdef CFW_IMAGE_X86
+// (x * c + 32768) >> 16 in 16-bit lanes, exactly: the product's high half,
+// plus its bit 15 (the rounding carry).
+CFW_IMAGE_AVX2 inline __m256i mulRound16(__m256i x, __m256i c) {
+    return _mm256_add_epi16(_mm256_mulhi_epi16(x, c), _mm256_srli_epi16(_mm256_mullo_epi16(x, c), 15));
+}
+
+// 16 bytes, widened to 16-bit lanes.
+CFW_IMAGE_AVX2 inline __m256i widen16(const std::uint8_t *p) {
+    return _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p)));
+}
+
+// yccToRgbaRow for 16 pixels a step; returns how many it did.
+CFW_IMAGE_AVX2 std::size_t yccToRgbaAvx2(const std::uint8_t *y, const std::uint8_t *cb, const std::uint8_t *cr,
+                                          std::size_t n, std::uint8_t *out) {
+    const __m256i bias = _mm256_set1_epi16(128);
+    const __m256i cr26345 = _mm256_set1_epi16(26345);
+    const __m256i cbM14942 = _mm256_set1_epi16(-14942);
+    const __m256i green = pairOf(-22554, 18734);
+    const __m256i half = _mm256_set1_epi32(32768);
+    const __m256i opaque = _mm256_set1_epi16(255);
+    std::size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256i yy = widen16(y + i);
+        const __m256i xb = _mm256_sub_epi16(widen16(cb + i), bias);
+        const __m256i xr = _mm256_sub_epi16(widen16(cr + i), bias);
+        const __m256i tr = mulRound16(xr, cr26345);
+        const __m256i tb = mulRound16(xb, cbM14942);
+        const __m256i lo = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(_mm256_unpacklo_epi16(xb, xr), green), half), 16);
+        const __m256i hi = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(_mm256_unpackhi_epi16(xb, xr), green), half), 16);
+        const __m256i tg = _mm256_packs_epi32(lo, hi);
+        const __m256i r = _mm256_add_epi16(_mm256_add_epi16(yy, xr), tr);
+        const __m256i g = _mm256_add_epi16(_mm256_sub_epi16(yy, xr), tg);
+        const __m256i b = _mm256_add_epi16(_mm256_add_epi16(yy, _mm256_add_epi16(xb, xb)), tb);
+        // Saturating packs clamp to 0..255. Per half: r then g, b then a.
+        const __m256i rg = _mm256_packus_epi16(r, g);
+        const __m256i ba = _mm256_packus_epi16(b, opaque);
+        const __m256i rb = _mm256_unpacklo_epi8(rg, ba);
+        const __m256i ga = _mm256_unpackhi_epi8(rg, ba);
+        const __m256i first = _mm256_unpacklo_epi8(rb, ga);  // pixels 0-3 | 8-11
+        const __m256i second = _mm256_unpackhi_epi8(rb, ga); // pixels 4-7 | 12-15
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + i * 4), _mm256_permute2x128_si256(first, second, 0x20));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + i * 4 + 32), _mm256_permute2x128_si256(first, second, 0x31));
+    }
+    return i;
+}
+#endif
+
 void yccToRgbaRow(const std::uint8_t *y, const std::uint8_t *cb, const std::uint8_t *cr, std::size_t n,
                   std::uint8_t *out) noexcept {
-    for (std::size_t i = 0; i < n; ++i) {
+    std::size_t i = 0;
+#ifdef CFW_IMAGE_X86
+    if (imagesimd::hasAvx2()) {
+        i = yccToRgbaAvx2(y, cb, cr, n, out);
+    }
+#endif
+    for (; i < n; ++i) {
         const auto yy = static_cast<std::int16_t>(y[i]);
         const auto xb = static_cast<std::int16_t>(cb[i] - 128);
         const auto xr = static_cast<std::int16_t>(cr[i] - 128);
@@ -1037,9 +1297,20 @@ Result<Image> Decoder::finish() {
         for (Component &c : components) {
             const std::size_t stride = c.blocksW * 8;
             const std::uint16_t *q = quant[static_cast<std::size_t>(c.quantTable)].data();
+            const std::uint16_t *qPaired = quantPaired[static_cast<std::size_t>(c.quantTable)].data();
+            std::array<std::int16_t, 64> reordered{};
             for (std::size_t by = 0; by < c.usedBlocksH; ++by) {
                 for (std::size_t bx = 0; bx < c.usedBlocksW; ++bx) {
-                    idct(c.block(bx, by), q, c.samples.data() + by * 8 * stride + bx * 8, stride);
+                    std::uint8_t *out = c.samples.data() + by * 8 * stride + bx * 8;
+                    const std::int16_t *block = c.block(bx, by);
+                    if (paired) {
+                        for (std::size_t i = 0; i < 64; ++i) {
+                            reordered[kPairedOrder[i]] = block[i];
+                        }
+                        idctPaired(reordered.data(), qPaired, q, out, stride);
+                    } else {
+                        idct(block, q, out, stride);
+                    }
                 }
             }
             c.coefficients = {}; // free as we go
