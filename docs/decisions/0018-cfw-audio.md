@@ -43,7 +43,7 @@ output that only worked on Windows (waveOut). The engine keeps its mixer; the re
 ## Not done
 
 - Vorbis floor type 0, Ogg files with several logical streams, MPEG Layer I and II, MP3 free format.
-- Capture (microphones), device enumeration and choosing a device other than the default.
+- Capture was added later, for Windows: see [0021](0021-audio-capture.md). Device enumeration and choosing a device other than the default.
 - Surround: more than two channels are opened, with left and right in the first two.
 
 ## Verification: an honest limit

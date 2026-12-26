@@ -20,7 +20,7 @@ implemented in this repository. It links only the C++ standard library and the o
 | **cfw-io** | Files and paths (UTF-8, atomic writes, memory mapping), JSON (strict, fast, with precise error positions), a binary reader/writer, zip archives, per-user settings and standard folders, processes. |
 | **cfw-net** | An event loop, TCP, TLS 1.2/1.3 through the OS, an HTTP/1.1 client, and WebSocket client and server. |
 | **cfw-image** | `Image`; PNG and JPEG decoding and encoding, and WebP decoding, exact to the pixel against the reference decoders; resizing and an atlas packer. |
-| **cfw-audio** | Sound output through the system's default device (WASAPI, ALSA, CoreAudio), pulled by a callback at 48 kHz stereo float; WAV, Ogg Vorbis, MP3 and FLAC decoders, whole-file and streaming with seeking; an offline and a streaming resampler. See [Sound](#sound-cfw-audio). |
+| **cfw-audio** | Sound output through the system's default device (WASAPI, ALSA, CoreAudio), pulled by a callback at 48 kHz stereo float; capture of the system's own sound and the microphone (Windows); WAV, Ogg Vorbis, MP3 and FLAC decoders, whole-file and streaming with seeking; an offline and a streaming resampler. See [Sound](#sound-cfw-audio). |
 | **cfw-text** | Unicode 18 (grapheme clusters, line breaking, bidi), a TrueType/CFF font parser, OpenType shaping for every script HarfBuzz shapes (Arabic, Hebrew, Thai, Hangul, the Indic scripts, Khmer, Myanmar and the 90-odd scripts of the Universal Shaping Engine), text layout, font fallback and a glyph atlas. |
 | **cfw-gfx** | A 2D `Painter`: paths, pens, dashes, gradients, images, transforms, clipping and blend modes, on an anti-aliased CPU rasteriser; SVG icons. |
 | **cfw-platform** | Native windows (Win32, X11), keyboard (by layout and by position), mouse (with a relative mode for cameras), touch and pen, gamepads, input methods (IME), file drag and drop, the clipboard, cursors, high-DPI, and OpenGL 3.3 contexts with a built-in function loader. See [Input](#input). |
@@ -144,6 +144,19 @@ if (device) device.value()->start();                       // no device: carry o
 Long music is not decoded up front: `AudioStream::open(bytes)` reads a piece at a time and seeks, and
 `StreamResampler` converts it block by block. `examples/play-audio` (`cfw-play-audio <file> [--stream]`) does both.
 
+```cpp
+#include "cfw/audio/AudioCapture.h"
+
+// What the computer is playing; AudioCaptureSource::Microphone for the microphone. Windows only.
+auto capture = cfw::AudioCapture::open(cfw::AudioCaptureSource::SystemOutput,
+    [&](const float *stereo, int frames, cfw::TimePoint time) { recorder.add(stereo, frames, time); });
+if (capture) capture.value()->start();
+```
+
+Capture is 48 kHz stereo float without holes: while nothing plays it delivers silence, and every block carries the
+time it was heard. `examples/record-audio` (`cfw-record-audio <file.wav> [--microphone] [--seconds <n>]`) records to
+a file.
+
 What works where. "Verified" means run and checked on that system; anything else is said.
 
 | | Windows | Linux | macOS |
@@ -153,6 +166,7 @@ What works where. "Verified" means run and checked on that system; anything else
 | MP3 decoder | Verified against FFmpeg's decoder on LAME's files, MPEG-1, 2 and 2.5 (within 1e-4 a sample), with gapless trimming and seeking. **Intensity stereo is implemented but unverified**: no encoder at hand produces it. Free-format streams are not supported. | Same. | Unverified, as above. |
 | Resamplers | Verified against computed tones. | Verified. | Unverified, as above. |
 | Output device | WASAPI shared mode. Verified on one Windows 11 machine: opened, started, pulled, stopped, destroyed while running (the test plays silence). **Unverified by hand:** following the default device when it is changed or unplugged, and devices that are not 48 kHz float stereo (the conversion itself is tested without hardware). | ALSA, loaded at run time. Verified in a container: loading `libasound`, the "no device" error, and the whole playback loop against ALSA's `null` device. **Unverified on real hardware**, and through PipeWire's or PulseAudio's ALSA plugin. | CoreAudio default output unit. **Unverified: written without a Mac, never compiled.** |
+| Capture | WASAPI loopback and microphone, shared mode. Verified under Wine against virtual devices: a tone recorded through each at its exact level and without glitches, silence while nothing plays, start, stop and destruction while running. **Unverified on a real Windows machine**, as are following the default device, Bluetooth and surround devices, and the microphone privacy setting (the conversions and the timing are tested without hardware). | Not implemented: `open()` fails with `Unsupported`. | Not implemented, as on Linux. |
 | Null device | Verified. | Verified. | Unverified, as above. |
 
 Every decoder has a fuzz target (`FuzzWav`, `FuzzFlac`, `FuzzVorbis`, `FuzzMp3`, and `FuzzAudio` for the
@@ -232,7 +246,7 @@ Warnings are errors in CFW's own code.
 modules/<module>/include/cfw/<name>/   public headers
 modules/<module>/src/                  implementation
 modules/<module>/tests/                tests, one executable per area
-examples/                              example programs (the widget gallery, cfw-play-audio, cfw-input-events)
+examples/                              example programs (the widget gallery, cfw-play-audio, cfw-record-audio, cfw-input-events)
 tools/installer/                       the Windows installer (online, offline, maintenance tool)
 fuzz/                                  fuzz targets and their corpus
 bench/                                 benchmarks

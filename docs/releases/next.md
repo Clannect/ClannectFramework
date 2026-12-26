@@ -55,6 +55,17 @@ Clannect Capture, and all of it is general-purpose. Before 1.0, the API may chan
   descriptors. Child processes end with the application.
 - **D-Bus:** file descriptors can be passed.
 
+### cfw-audio
+
+- **`AudioCapture`:** records what the computer is playing (WASAPI loopback) or the microphone, on Windows. The
+  callback gets 48 kHz stereo float whatever the device delivers, with surround sound mixed down.
+  - The stream has no holes: while nothing plays, or the device is unplugged, it delivers silence, so a
+    recording keeps pace with the clock. Each block carries the time it was heard, for syncing with video.
+  - It follows the default device, as `AudioDevice` does.
+  - It was tested under Wine with virtual devices, not yet on a real Windows machine. On Linux and macOS
+    `open()` fails with `Unsupported`.
+- **`cfw-record-audio`** is a new example that records either one to a WAV file.
+
 ### cfw-gfx
 
 - **`BlendMode::Difference`:** each colour channel becomes |source − destination|, using Qt's formula. White

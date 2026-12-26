@@ -15,6 +15,11 @@ add_executable(cfw-play-audio play-audio/main.cpp)
 target_link_libraries(cfw-play-audio PRIVATE cfw-audio cfw-io)
 cfw_configure_target(cfw-play-audio)
 
+# Records the system's sound or the microphone to a WAV file (run it by hand).
+add_executable(cfw-record-audio record-audio/main.cpp)
+target_link_libraries(cfw-record-audio PRIVATE cfw-audio cfw-io)
+cfw_configure_target(cfw-record-audio)
+
 # Prints every input event a window and the gamepads produce (run it by hand).
 add_executable(cfw-input-events input-events/main.cpp)
 target_link_libraries(cfw-input-events PRIVATE cfw-platform)

@@ -53,6 +53,26 @@ seek, and <code>StreamResampler</code> converts it block by block.</p>
 <pre><code class="language-sh">cfw-play-audio music.ogg            # decode it all, then play
 cfw-play-audio music.ogg --stream   # decode while playing</code></pre>
 
+<h2>Record sound</h2>
+<p><code>AudioCapture</code> records what the computer is playing, or the microphone. It works on Windows; on
+Linux and macOS <code>open</code> fails with <code>Unsupported</code>.</p>
+<pre><code class="language-cpp">#include "cfw/audio/AudioCapture.h"
+
+auto capture = cfw::AudioCapture::open(
+    cfw::AudioCaptureSource::SystemOutput,                 // or Microphone
+    [&amp;](const float *stereo, int frames, cfw::TimePoint time) { recorder.add(stereo, frames, time); });
+if (capture) capture.value()->start();</code></pre>
+<p>The callback always gets 48 kHz stereo float. While nothing plays it gets silence, so a recording keeps pace
+with the clock, and <code>time</code> says when each block was heard. To record the system and the microphone as
+separate tracks, open two captures.</p>
+<p>The example program <code>examples/record-audio</code> records to a file:</p>
+<pre><code class="language-sh">cfw-record-audio game.wav --seconds 30
+cfw-record-audio voice.wav --microphone</code></pre>
+<div class="note">
+    <span class="note-title">Unverified</span>
+    <p>Capture has been tested under Wine with virtual devices, but not yet on a real Windows machine.</p>
+</div>
+
 <h2>Formats</h2>
 <table>
     <thead>
