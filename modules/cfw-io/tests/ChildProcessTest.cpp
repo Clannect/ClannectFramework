@@ -2,7 +2,11 @@
 // interrupting and stopping. POSIX shells drive it; on Windows the test
 // checks starting and stopping only.
 
+#include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <memory>
+#include <thread>
 
 #include "cfw/io/ChildProcess.h"
 #include "cfw/io/Process.h"
@@ -17,7 +21,39 @@ using namespace cfw;
 using cfw::test::check;
 using cfw::test::checkEqual;
 
-int main() {
+namespace {
+
+// Waits until the program has written "ready".
+bool waitReady(ChildProcess &p) {
+    String out;
+    for (int i = 0; i < 500; ++i) {
+        out += p.takeStandardOutput();
+        if (out.find("ready") != String::npos) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+
+// Destroys `p` while a program that it started holds its output open for
+// kHoldSeconds; that must not hold up the destructor.
+constexpr int kHoldSeconds = 8;
+void checkDestroyedInTime(std::unique_ptr<ChildProcess> p) {
+    const TimePoint start = Clock::now();
+    p.reset();
+    check(Clock::now() - start < std::chrono::seconds(4), "destroying it does not wait for what it started");
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--hold-output") == 0) {
+        std::puts("ready");
+        std::fflush(stdout);
+        std::this_thread::sleep_for(std::chrono::seconds(kHoldSeconds));
+        return 0;
+    }
 #ifdef _WIN32
     const auto cmd = findExecutable("cmd");
     check(cmd.has_value(), "cmd.exe is found");
@@ -29,6 +65,15 @@ int main() {
         if (p) {
             check(p.value()->wait(std::chrono::seconds(10)), "and ends");
             checkEqual(p.value()->exitCode().value_or(-1), 0, "with exit code 0");
+        }
+        // cmd runs this test again, which keeps cmd's output open after cmd
+        // is stopped.
+        o.arguments = {"/c", argv[0], "--hold-output"};
+        auto holder = ChildProcess::start(*cmd, o);
+        check(bool(holder), "cmd starts another program");
+        if (holder) {
+            check(waitReady(*holder.value()), "which runs");
+            checkDestroyedInTime(std::move(holder).value());
         }
     }
 #else
@@ -85,11 +130,12 @@ int main() {
         p->wait(std::chrono::seconds(5));
     }
     {
-        // Interrupt: SIGINT, which a shell running sleep dies of.
+        // Interrupt: SIGINT, which this test run again dies of. Not a shell
+        // running sleep: dash holds the signal back until sleep has ended.
         ChildProcessOptions o;
-        o.arguments = {"-c", "sleep 30"};
-        auto p = std::move(ChildProcess::start(*sh, o)).value();
-        check(p->running(), "a long program runs");
+        o.arguments = {"--hold-output"};
+        auto p = std::move(ChildProcess::start(argv[0], o)).value();
+        check(waitReady(*p) && p->running(), "a long program runs");
         p->interrupt();
         check(p->wait(std::chrono::seconds(5)), "interrupt stops it");
         checkEqual(p->exitCode().value_or(-1), 128 + 2, "by SIGINT");
@@ -97,10 +143,11 @@ int main() {
     {
         // Destroying a running one stops it.
         ChildProcessOptions o;
-        o.arguments = {"-c", "trap '' TERM; sleep 30"};
+        o.arguments = {"-c", "trap '' TERM; echo ready; sleep " + std::to_string(kHoldSeconds) + "; exit 0"};
         auto p = std::move(ChildProcess::start(*sh, o)).value();
         const pid_t pid = pid_t(p->processId());
-        p.reset();
+        check(waitReady(*p), "a program that ignores TERM runs");
+        checkDestroyedInTime(std::move(p)); // its sleep still holds the output
         check(::kill(pid, 0) != 0, "destroying it ends the program (killed when it ignores TERM)");
     }
     check(!ChildProcess::start(Path("/nonexistent/program"), {}), "a missing program fails to start");

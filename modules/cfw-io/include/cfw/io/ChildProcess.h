@@ -20,7 +20,8 @@
 // (a PipeWire remote from the screen-cast portal, for one).
 //
 // Destroying a ChildProcess that still runs stops it (terminate, then kill
-// after a second) and waits for it.
+// after a second) and waits for it. Programs it started itself are neither
+// stopped nor waited for, even when they still hold its output open.
 //
 // Threads: start, write and the signal calls from one thread; readExactly
 // from one other thread at a time; the take* calls from any thread.
@@ -100,7 +101,14 @@ private:
         std::size_t limit = 0;
         void append(const char *data, std::size_t size);
         String take();
+#ifdef _WIN32
+        void *reader = nullptr; // the reading thread, for cancelling its read
+        bool stop = false;
+        bool finished = false;
+#endif
     };
+    // Ends the threads that collect output, whoever still holds the pipes.
+    void stopCollecting();
     void reap(bool block);
 
     std::int64_t m_pid = 0;
@@ -114,6 +122,7 @@ private:
 #else
     int m_input = -1;
     int m_stream = -1;
+    int m_wake[2] = {-1, -1}; // a byte in it tells the collecting threads to stop
 #endif
 };
 

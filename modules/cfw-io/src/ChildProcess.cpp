@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -202,12 +203,25 @@ Result<std::unique_ptr<ChildProcess>> ChildProcess::start(const Path &program, c
     p->m_out.limit = p->m_err.limit = options.maxCollected;
     auto collect = [](HANDLE pipe, Collector &into) {
         return std::thread([pipe, &into] {
+            auto stopped = [&into] {
+                std::lock_guard lock(into.mutex);
+                return into.stop;
+            };
+            {
+                HANDLE self = nullptr;
+                DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self, THREAD_TERMINATE,
+                                FALSE, 0);
+                std::lock_guard lock(into.mutex);
+                into.reader = self;
+            }
             char buffer[8192];
             DWORD n = 0;
-            while (ReadFile(pipe, buffer, sizeof buffer, &n, nullptr) && n > 0) {
+            while (!stopped() && ReadFile(pipe, buffer, sizeof buffer, &n, nullptr) && n > 0) {
                 into.append(buffer, n);
             }
             CloseHandle(pipe);
+            std::lock_guard lock(into.mutex);
+            into.finished = true;
         });
     };
     if (options.standardOutput == Output::Collect) {
@@ -285,6 +299,36 @@ void ChildProcess::terminate() {
 
 void ChildProcess::kill() { terminate(); }
 
+void ChildProcess::stopCollecting() {
+    auto stop = [](std::thread &thread, Collector &from) {
+        if (!thread.joinable()) {
+            return;
+        }
+        // Again until it has ended: a cancel that comes just before the read
+        // starts does nothing.
+        for (;;) {
+            {
+                std::lock_guard lock(from.mutex);
+                from.stop = true;
+                if (from.finished) {
+                    break;
+                }
+                if (from.reader) {
+                    CancelSynchronousIo(from.reader);
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        thread.join();
+        if (from.reader) {
+            CloseHandle(from.reader);
+            from.reader = nullptr;
+        }
+    };
+    stop(m_outThread, m_out);
+    stop(m_errThread, m_err);
+}
+
 ChildProcess::~ChildProcess() {
     if (running()) {
         terminate();
@@ -294,12 +338,7 @@ ChildProcess::~ChildProcess() {
     if (m_stream) {
         CloseHandle(m_stream);
     }
-    if (m_outThread.joinable()) {
-        m_outThread.join();
-    }
-    if (m_errThread.joinable()) {
-        m_errThread.join();
-    }
+    stopCollecting();
     if (m_process) {
         CloseHandle(m_process);
     }
@@ -309,9 +348,9 @@ ChildProcess::~ChildProcess() {
 
 Result<std::unique_ptr<ChildProcess>> ChildProcess::start(const Path &program, const ChildProcessOptions &options) {
     using Output = ChildProcessOptions::Output;
-    int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1}, status[2] = {-1, -1};
+    int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1}, wake[2] = {-1, -1}, status[2] = {-1, -1};
     auto closeAll = [&] {
-        for (int *p : {in, out, err, status}) {
+        for (int *p : {in, out, err, wake, status}) {
             for (int i = 0; i < 2; ++i) {
                 if (p[i] >= 0) {
                     ::close(p[i]);
@@ -322,11 +361,11 @@ Result<std::unique_ptr<ChildProcess>> ChildProcess::start(const Path &program, c
     };
     if ((options.writableInput && ::pipe(in) != 0) ||
         (options.standardOutput != Output::Discard && ::pipe(out) != 0) ||
-        (options.standardError != Output::Discard && ::pipe(err) != 0) || ::pipe(status) != 0) {
+        (options.standardError != Output::Discard && ::pipe(err) != 0) || ::pipe(wake) != 0 || ::pipe(status) != 0) {
         closeAll();
         return Error(ErrorCode::IoError, "could not create pipes");
     }
-    for (int fd : {in[1], out[0], err[0], status[0], status[1]}) {
+    for (int fd : {in[1], out[0], err[0], wake[0], wake[1], status[0], status[1]}) {
         if (fd >= 0) {
             ::fcntl(fd, F_SETFD, FD_CLOEXEC);
         }
@@ -411,11 +450,23 @@ Result<std::unique_ptr<ChildProcess>> ChildProcess::start(const Path &program, c
     std::unique_ptr<ChildProcess> p(new ChildProcess());
     p->m_pid = pid;
     p->m_input = in[1];
+    p->m_wake[0] = wake[0];
+    p->m_wake[1] = wake[1];
     p->m_out.limit = p->m_err.limit = options.maxCollected;
-    auto collect = [](int fd, Collector &into) {
-        return std::thread([fd, &into] {
+    auto collect = [wakeFd = wake[0]](int fd, Collector &into) {
+        return std::thread([fd, wakeFd, &into] {
             char buffer[8192];
             for (;;) {
+                pollfd ready[2] = {{fd, POLLIN, 0}, {wakeFd, POLLIN, 0}};
+                if (::poll(ready, 2, -1) < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                if (ready[1].revents != 0) {
+                    break;
+                }
                 const ssize_t n = ::read(fd, buffer, sizeof buffer);
                 if (n > 0) {
                     into.append(buffer, std::size_t(n));
@@ -511,6 +562,23 @@ void ChildProcess::kill() {
     }
 }
 
+void ChildProcess::stopCollecting() {
+    // One byte stops both threads: neither reads it, so it stays.
+    const char byte = 0;
+    while (::write(m_wake[1], &byte, 1) < 0 && errno == EINTR) {
+    }
+    if (m_outThread.joinable()) {
+        m_outThread.join();
+    }
+    if (m_errThread.joinable()) {
+        m_errThread.join();
+    }
+    for (int &fd : m_wake) {
+        ::close(fd);
+        fd = -1;
+    }
+}
+
 ChildProcess::~ChildProcess() {
     closeInput();
     if (running()) {
@@ -523,12 +591,7 @@ ChildProcess::~ChildProcess() {
     if (m_stream >= 0) {
         ::close(m_stream);
     }
-    if (m_outThread.joinable()) {
-        m_outThread.join();
-    }
-    if (m_errThread.joinable()) {
-        m_errThread.join();
-    }
+    stopCollecting();
 }
 
 #endif
