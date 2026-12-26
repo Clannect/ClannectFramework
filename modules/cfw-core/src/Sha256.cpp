@@ -9,6 +9,7 @@
 // (checked once at run time), the portable rounds otherwise.
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #define CFW_SHA256_NI 1
+#include <cpuid.h>
 #include <immintrin.h>
 #endif
 
@@ -31,8 +32,14 @@ constexpr std::uint32_t rotr(std::uint32_t x, int n) noexcept { return (x >> n) 
 #if CFW_SHA256_NI
 bool hasShaInstructions() noexcept {
     static const bool has = [] {
+        // SHA is bit 29 of EBX in CPUID leaf 7. Read here because Clang 18's
+        // __builtin_cpu_supports does not know the name "sha".
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) == 0 || (ebx & (1u << 29)) == 0) {
+            return false;
+        }
         __builtin_cpu_init();
-        return __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
+        return __builtin_cpu_supports("sse4.1") != 0;
     }();
     return has;
 }

@@ -31,9 +31,9 @@ Image checker(int w, int h, bool straight) {
         for (int x = 0; x < w; ++x) {
             std::uint8_t *p = img.pixels().data() + std::size_t(y) * img.stride() + std::size_t(x) * 4;
             const bool on = ((x / 4) + (y / 4)) % 2 == 0;
-            const std::uint8_t a = straight ? std::uint8_t(128 + (x * 127) / std::max(1, w - 1)) : 255;
-            p[0] = on ? 230 : std::uint8_t(x * 255 / w);
-            p[1] = on ? 40 : std::uint8_t(y * 255 / h);
+            const std::uint8_t a = std::uint8_t(straight ? 128 + (x * 127) / std::max(1, w - 1) : 255);
+            p[0] = std::uint8_t(on ? 230 : x * 255 / w);
+            p[1] = std::uint8_t(on ? 40 : y * 255 / h);
             p[2] = on ? 90 : 200;
             p[3] = a;
         }
