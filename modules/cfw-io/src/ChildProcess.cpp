@@ -11,6 +11,7 @@
 
 #include <filesystem>
 
+#include "InheritedHandles.h"
 #include "cfw/core/Utf8.h"
 #else
 #include <cerrno>
@@ -165,19 +166,16 @@ Result<std::unique_ptr<ChildProcess>> ChildProcess::start(const Path &program, c
     if (!makeOut(options.standardOutput, outRead, outWrite) || !makeOut(options.standardError, errRead, errWrite)) {
         return Error(ErrorCode::IoError, "could not create a pipe");
     }
-    STARTUPINFOW startup{};
-    startup.cb = sizeof startup;
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = inRead;
-    startup.hStdOutput = outWrite;
-    startup.hStdError = errWrite;
+    InheritedHandles streams(inRead, outWrite, errWrite);
     PROCESS_INFORMATION info{};
     std::vector<wchar_t> line(commandLine.begin(), commandLine.end());
     line.push_back(0);
-    const BOOL started = CreateProcessW(reinterpret_cast<const wchar_t *>(programText.c_str()), line.data(), nullptr,
-                                        nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
-                                        directory.empty() ? nullptr : reinterpret_cast<const wchar_t *>(directory.c_str()),
-                                        &startup, &info);
+    const bool started =
+        streams.valid() &&
+        CreateProcessW(reinterpret_cast<const wchar_t *>(programText.c_str()), line.data(), nullptr, nullptr,
+                       streams.any(), CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                       directory.empty() ? nullptr : reinterpret_cast<const wchar_t *>(directory.c_str()),
+                       streams.startup(), &info);
     for (HANDLE h : {inRead, outWrite, errWrite}) {
         if (h && h != INVALID_HANDLE_VALUE) {
             CloseHandle(h);

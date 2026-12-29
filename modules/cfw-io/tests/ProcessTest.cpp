@@ -1,8 +1,24 @@
 // Running programs: output on both streams, exit codes, arguments passed
 // exactly (spaces, quotes, backslashes, no shell), the working directory, a
-// timeout, and a program that does not exist.
+// timeout, a program that does not exist, and that a program gets nothing but
+// its own streams.
 
 #include "cfw/io/Process.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 #include "cfw/io/FileSystem.h"
 #include "cfw/io/TemporaryDirectory.h"
@@ -13,6 +29,54 @@ using cfw::test::check;
 using cfw::test::checkEqual;
 
 namespace {
+
+// An inheritable pipe, as another thread has one while it starts a program.
+// Once ended() closes our writing end the pipe is over at once, unless a
+// program that was started meanwhile got hold of it.
+class OpenPipe {
+public:
+#ifdef _WIN32
+    OpenPipe() {
+        SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+        check(CreatePipe(&m_read, &m_write, &inherit, 0), "a pipe");
+    }
+    bool ended() {
+        CloseHandle(m_write);
+        DWORD waiting = 0;
+        const bool over = !PeekNamedPipe(m_read, nullptr, 0, nullptr, &waiting, nullptr);
+        CloseHandle(m_read);
+        return over;
+    }
+
+private:
+    HANDLE m_read = nullptr, m_write = nullptr;
+#else
+    OpenPipe() { check(::pipe(m_fds) == 0, "a pipe"); }
+    bool ended() {
+        ::close(m_fds[1]);
+        pollfd p{m_fds[0], POLLIN, 0};
+        const bool over = ::poll(&p, 1, 0) == 1 && (p.revents & POLLHUP);
+        ::close(m_fds[0]);
+        return over;
+    }
+
+private:
+    int m_fds[2] = {-1, -1};
+#endif
+};
+
+void nothingElseIsInherited(const Path &self) {
+    OpenPipe pipe;
+    ProcessOptions options;
+    options.arguments = {"--run-a-while"};
+    std::thread running([&] {
+        const auto result = runProcess(self, options);
+        check(result && result.value().exitCode == 0, "a program that runs for a while");
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000)); // by now it has started
+    check(pipe.ended(), "does not hold on to a pipe that is not its own");
+    running.join();
+}
 
 #ifdef _WIN32
 
@@ -99,7 +163,12 @@ void failures() {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--run-a-while") == 0) {
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        return 0;
+    }
+    nothingElseIsInherited(Path(argv[0]));
 #ifdef _WIN32
     windows();
 #else

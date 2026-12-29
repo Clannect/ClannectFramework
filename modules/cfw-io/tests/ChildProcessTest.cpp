@@ -1,6 +1,7 @@
 // ChildProcess: collected and streamed output, input, passed descriptors,
-// interrupting and stopping. POSIX shells drive it; on Windows the test
-// checks starting and stopping only.
+// interrupting and stopping, and that a program gets nothing but its own
+// streams. POSIX shells drive it; on Windows the test checks starting,
+// stopping and the streams only.
 
 #include <chrono>
 #include <cstdio>
@@ -12,8 +13,14 @@
 #include "cfw/io/Process.h"
 #include "cfw/test/Check.h"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <csignal>
+#include <poll.h>
 #include <unistd.h>
 #endif
 
@@ -45,6 +52,50 @@ void checkDestroyedInTime(std::unique_ptr<ChildProcess> p) {
     check(Clock::now() - start < std::chrono::seconds(4), "destroying it does not wait for what it started");
 }
 
+// An inheritable pipe, as another thread has one while it starts a program.
+// Once ended() closes our writing end the pipe is over at once, unless a
+// program that was started meanwhile got hold of it.
+class OpenPipe {
+public:
+#ifdef _WIN32
+    OpenPipe() {
+        SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+        check(CreatePipe(&m_read, &m_write, &inherit, 0), "a pipe");
+    }
+    bool ended() {
+        CloseHandle(m_write);
+        DWORD waiting = 0;
+        const bool over = !PeekNamedPipe(m_read, nullptr, 0, nullptr, &waiting, nullptr);
+        CloseHandle(m_read);
+        return over;
+    }
+
+private:
+    HANDLE m_read = nullptr, m_write = nullptr;
+#else
+    OpenPipe() { check(::pipe(m_fds) == 0, "a pipe"); }
+    bool ended() {
+        ::close(m_fds[1]);
+        pollfd p{m_fds[0], POLLIN, 0};
+        const bool over = ::poll(&p, 1, 0) == 1 && (p.revents & POLLHUP);
+        ::close(m_fds[0]);
+        return over;
+    }
+
+private:
+    int m_fds[2] = {-1, -1};
+#endif
+};
+
+void nothingElseIsInherited(const Path &self) {
+    OpenPipe pipe;
+    ChildProcessOptions o;
+    o.arguments = {"--hold-output"};
+    auto p = ChildProcess::start(self, o);
+    check(p && waitReady(*p.value()), "a program that runs for a while");
+    check(pipe.ended(), "does not hold on to a pipe that is not its own");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -54,6 +105,7 @@ int main(int argc, char **argv) {
         std::this_thread::sleep_for(std::chrono::seconds(kHoldSeconds));
         return 0;
     }
+    nothingElseIsInherited(Path(argv[0]));
 #ifdef _WIN32
     const auto cmd = findExecutable("cmd");
     check(cmd.has_value(), "cmd.exe is found");

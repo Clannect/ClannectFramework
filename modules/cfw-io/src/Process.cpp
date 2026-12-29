@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <thread>
 
+#include "InheritedHandles.h"
 #include "cfw/core/Utf8.h"
 #else
 #include <cerrno>
@@ -130,20 +131,16 @@ Result<ProcessResult> runProcess(const Path &program, const ProcessOptions &opti
     SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(errRead, HANDLE_FLAG_INHERIT, 0);
 
-    STARTUPINFOW startup{};
-    startup.cb = sizeof startup;
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    startup.hStdOutput = outWrite;
-    startup.hStdError = errWrite;
+    InheritedHandles streams(GetStdHandle(STD_INPUT_HANDLE), outWrite, errWrite);
     PROCESS_INFORMATION info{};
     std::vector<wchar_t> mutableLine(commandLine.begin(), commandLine.end());
     mutableLine.push_back(0);
-    const BOOL started =
+    const bool started =
+        streams.valid() &&
         CreateProcessW(reinterpret_cast<const wchar_t *>(programText.value().c_str()), mutableLine.data(), nullptr,
-                       nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                       nullptr, streams.any(), CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
                        directory.empty() ? nullptr : reinterpret_cast<const wchar_t *>(directory.c_str()),
-                       &startup, &info);
+                       streams.startup(), &info);
     CloseHandle(outWrite);
     CloseHandle(errWrite);
     if (!started) {
@@ -232,6 +229,13 @@ Result<ProcessResult> runProcess(const Path &program, const ProcessOptions &opti
         ::close(status[0]);
         ::dup2(out[1], 1);
         ::dup2(err[1], 2);
+        // Nothing else of ours leaks into it: a program that another thread is
+        // starting would share its output with this one.
+        for (int fd = 3; fd < 1024; ++fd) {
+            if (fd != status[1]) {
+                ::close(fd);
+            }
+        }
         if (!directory.empty() && ::chdir(directory.c_str()) != 0) {
             const int e = errno;
             [[maybe_unused]] const ssize_t w = ::write(status[1], &e, sizeof e);
